@@ -1,17 +1,14 @@
 import { NextRequest } from "next/server";
 import { actionLabels } from "@/lib/constants";
 import {
-
   calculateDistanceMeters,
-  dateKeyInTimezone,
   getNextActions,
   isOutOfOrder,
-  minutesSinceMidnight,
-  nowIso,
   parseTimeToMinutes
 } from "@/lib/calculations";
-import { fetchOperationalHolidays } from "@/lib/services/holiday-operations";
-import { computeEarlyLeaveFromJourney, computeLateFromJourney, resolveExpectedJourney } from "@/lib/services/schedule-engine";
+import { mapClockPersistenceError, resolveClockBranch } from "@/lib/services/clock-registration";
+import { computeEarlyLeaveFromJourney, computeLateFromJourney } from "@/lib/services/schedule-engine";
+import { loadClockContext } from "@/lib/server/clock-context";
 import { getSupabaseAdmin } from "@/lib/server/db";
 import { fail, ok, readJson } from "@/lib/server/http";
 import { assertPin, getGenericPinErrorMessage, getPinBlockMessage, isPinTemporarilyBlocked, recordPinAttempt, verifyPin } from "@/lib/server/pin";
@@ -23,12 +20,6 @@ const actions = ["start_shift", "start_lunch", "end_lunch", "start_break", "end_
 
 const CLOCK_RATE_LIMIT_WINDOW_MS = 2 * 60 * 1000;
 const CLOCK_RATE_LIMIT_MAX = 5;
-
-function previousDateKey(dateKey: string) {
-  const date = new Date(`${dateKey}T12:00:00Z`);
-  date.setUTCDate(date.getUTCDate() - 1);
-  return date.toISOString().slice(0, 10);
-}
 
 function clientIp(request: NextRequest) {
   return (request.headers.get("x-forwarded-for") || request.headers.get("x-real-ip") || "unknown").split(",")[0].trim();
@@ -101,12 +92,25 @@ export async function POST(request: NextRequest) {
     });
     if (!validPin) return fail(getGenericPinErrorMessage(), 401);
 
-    const today = dateKeyInTimezone();
-    const yesterday = previousDateKey(today);
-    const selectedBranchId = body.branchId || employee.branch_id;
-    let branch = (employee.branches as any) || null;
+    const context = await loadClockContext({
+      supabase,
+      employee: employee as any
+    });
+    const {
+      today,
+      timestamp,
+      workPeriodReference,
+      journey,
+      registeredMinutesNow
+    } = context;
+    const branchDecision = resolveClockBranch({
+      employeeBranchId: employee.branch_id,
+      requestedBranchId: body.branchId,
+      journey
+    });
+    const selectedBranchId = branchDecision.requiredBranchId;
 
-    if (selectedBranchId !== employee.branch_id) {
+    if (selectedBranchId !== employee.branch_id && !branchDecision.followsPublishedSchedule) {
       if (settings.allow_different_branch_with_authorization === false) {
         return fail("Ponto em filial diferente está desativado nas configurações.", 403);
       }
@@ -122,16 +126,15 @@ export async function POST(request: NextRequest) {
 
       if (authError) return fail("Erro ao validar autorização temporária de filial.", 500, authError.message);
       if (!authorization) return fail("Você não está autorizado a bater ponto nesta filial hoje.", 403);
-      const { data: authorizedBranch, error: branchError } = await supabase
-        .from("branches")
-        .select("*")
-        .eq("id", selectedBranchId)
-        .eq("active", true)
-        .maybeSingle();
-      if (branchError) return fail("Erro ao buscar filial autorizada.", 500, branchError.message);
-      branch = authorizedBranch;
     }
 
+    const { data: branch, error: branchError } = await supabase
+      .from("branches")
+      .select("*")
+      .eq("id", selectedBranchId)
+      .eq("active", true)
+      .maybeSingle();
+    if (branchError) return fail("Erro ao buscar a filial definida para o ponto.", 500, branchError.message);
     if (!branch?.active) return fail("Filial inativa ou não encontrada.", 404);
 
     if (branch.geofence_enabled === false) return fail("Esta filial está sem geofence ativa. Peça ao RH para configurar a localização no mapa.", 409);
@@ -150,63 +153,7 @@ export async function POST(request: NextRequest) {
     const gpsAccuracy = Number.isFinite(Number(body.gpsAccuracyMeters)) ? Math.round(Number(body.gpsAccuracyMeters)) : null;
     const maxAccuracy = Number(settings.max_gps_accuracy_meters || 100);
     const poorAccuracy = Boolean(gpsAccuracy && gpsAccuracy > maxAccuracy);
-    const timestamp = nowIso();
     const deviceInfo = body.deviceInfo || request.headers.get("user-agent") || "dispositivo não identificado";
-    const [schedulesResult, holidays] = await Promise.all([
-      supabase
-        .from("work_schedules")
-        .select("*, schedule_breaks(*), shift_templates(entry_tolerance_minutes,exit_tolerance_minutes,overtime_allowed)")
-        .eq("employee_id", employee.id)
-        .eq("active", true)
-        .eq("schedule_status", "published")
-        .lte("effective_from", today)
-        .or(`effective_until.is.null,effective_until.gte.${yesterday}`),
-      fetchOperationalHolidays({
-        supabase,
-        startDate: yesterday,
-        endDate: today,
-        branchIds: [selectedBranchId]
-      })
-    ]);
-    if (schedulesResult.error) return fail("Erro ao buscar escala do funcionário.", 500, schedulesResult.error.message);
-    const schedules = schedulesResult.data || [];
-    const todayJourney = resolveExpectedJourney({
-      employee,
-      dateKey: today,
-      schedules: (schedules || []) as any,
-      holidays: holidays as any
-    });
-    const yesterdayJourney = resolveExpectedJourney({
-      employee,
-      dateKey: yesterday,
-      schedules: (schedules || []) as any,
-      holidays: holidays as any
-    });
-    const { data: yesterdayEntries, error: yesterdayEntriesError } = await supabase
-      .from("time_entries")
-      .select("action,status,entry_timestamp")
-      .eq("employee_id", employee.id)
-      .eq("entry_date", yesterday)
-      .order("entry_timestamp", { ascending: true });
-    if (yesterdayEntriesError) return fail("Erro ao verificar a jornada noturna anterior.", 500, yesterdayEntriesError.message);
-    const usableYesterdayEntries = (yesterdayEntries || []).filter((entry: any) =>
-      ["valid", "pending_review", "adjusted"].includes(entry.status)
-    );
-    const previousJourneyOpen =
-      usableYesterdayEntries.some((entry: any) => entry.action === "start_shift") &&
-      !usableYesterdayEntries.some((entry: any) => entry.action === "end_shift");
-    const registeredMinutesNow = minutesSinceMidnight(new Date(timestamp));
-    const yesterdayEndMinutes = parseTimeToMinutes(yesterdayJourney.expected_end_time);
-    const withinYesterdayOvernightWindow =
-      yesterdayJourney.expected &&
-      yesterdayJourney.ends_next_day &&
-      previousJourneyOpen &&
-      registeredMinutesNow <= yesterdayEndMinutes + Math.max(120, Number(settings.early_leave_tolerance_minutes || 15));
-    const workPeriodReference = withinYesterdayOvernightWindow ? yesterday : today;
-    const journey = withinYesterdayOvernightWindow ? yesterdayJourney : todayJourney;
-    if (journey.source === "schedule" && journey.branch_id !== selectedBranchId) {
-      return fail("Sua escala de hoje está vinculada a outra filial. Selecione a unidade indicada na escala ou procure o gerente.", 409);
-    }
     const weekday = new Date(`${workPeriodReference}T12:00:00Z`).getUTCDay();
     const [{ data: operationException, error: exceptionError }, { data: operationHours, error: operationHoursError }] = await Promise.all([
       supabase
@@ -252,14 +199,7 @@ export async function POST(request: NextRequest) {
       return fail("O registro está fora da janela autorizada para esta jornada. Procure o gerente para solicitar uma exceção.", 403);
     }
 
-    const { data: todayEntries, error: todayError } = await supabase
-      .from("time_entries")
-      .select("*")
-      .eq("employee_id", employee.id)
-      .eq("entry_date", workPeriodReference)
-      .order("entry_timestamp", { ascending: true });
-
-    if (todayError) return fail("Erro ao buscar registros do dia.", 500, todayError.message);
+    const todayEntries = context.entries;
 
     const normalizedIdempotencyKey = body.idempotencyKey && /^[a-zA-Z0-9:_-]{12,120}$/.test(body.idempotencyKey) ? body.idempotencyKey : null;
     if (normalizedIdempotencyKey) {
@@ -526,15 +466,23 @@ export async function POST(request: NextRequest) {
         occurrence_review_status: needsReview ? "pending_review" : "approved",
         review_flags: reviewFlags
       };
-    const { data: registration, error: insertError } = await supabase.rpc("register_time_entry_v230", {
+    const { data: registration, error: insertError } = await supabase.rpc("register_time_entry_v242", {
       entry_record: finalEntryRecord
     });
 
     if (insertError) {
-      if ((insertError as any).code === "23505" || /fora de ordem|já existe|idempotência/i.test(insertError.message)) {
-        return fail("Este ponto já foi registrado hoje.", 409, insertError.message);
-      }
-      return fail("Não foi possível registrar o ponto.", 500, insertError.message);
+      const mappedError = mapClockPersistenceError(insertError);
+      console.error("[clock-register] Falha transacional", {
+        code: insertError.code,
+        message: insertError.message,
+        employeeId: employee.id,
+        branchId: branch.id,
+        scheduleId: journey.schedule_id || null,
+        action
+      });
+      return fail(mappedError.message, mappedError.status, insertError.message, {
+        code: mappedError.code
+      });
     }
     const entryId = registration?.entry_id;
     const { data: entry, error: reloadError } = await supabase
@@ -561,9 +509,23 @@ export async function POST(request: NextRequest) {
       accuracyMeters: gpsAccuracy,
       insideAllowedRadius: inside,
       status: entry.status,
-      next: getNextActions(refreshedEntries || [])
+      next: getNextActions(refreshedEntries || []),
+      branch: {
+        id: branch.id,
+        name: branch.name,
+        selectedFromSchedule: branchDecision.followsPublishedSchedule,
+        automaticallyAdjusted: branchDecision.branchChangedBySchedule
+      }
     });
   } catch (error) {
-    return fail(error instanceof Error ? error.message : "Erro inesperado.", 500);
+    const message = error instanceof Error ? error.message : "Erro inesperado.";
+    if (/PIN válido|Corpo JSON inválido/i.test(message)) return fail(message, 400);
+    console.error("[clock-register] Falha inesperada", { message });
+    return fail(
+      "O serviço de ponto encontrou uma instabilidade antes de concluir o registro. Tente novamente; se persistir, informe o gerente.",
+      500,
+      message,
+      { code: "CLOCK_UNEXPECTED_FAILURE" }
+    );
   }
 }

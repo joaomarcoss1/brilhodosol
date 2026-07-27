@@ -31,6 +31,8 @@ const v24ContractPath = "supabase/migrations/025_v240_regras_contratuais.sql";
 const v24LedgerPath = "supabase/migrations/026_v240_banco_horas_ledger.sql";
 const v24AdjustmentPath = "supabase/migrations/027_v240_ajuste_folha_transacional.sql";
 const v24RuleVersionPath = "supabase/migrations/028_v240_versionamento_regras_folha.sql";
+const v241PayrollFixPath = "supabase/migrations/029_v241_corrige_closure_checklist_folha.sql";
+const v242ClockIntegrityPath = "supabase/migrations/030_v242_integridade_escala_registro_ponto.sql";
 const v17 = read(v17Path);
 const v19 = read(v19Path);
 const v20 = read(v20Path);
@@ -43,6 +45,8 @@ const v24Contract = read(v24ContractPath);
 const v24Ledger = read(v24LedgerPath);
 const v24Adjustment = read(v24AdjustmentPath);
 const v24RuleVersion = read(v24RuleVersionPath);
+const v241PayrollFix = read(v241PayrollFixPath);
+const v242ClockIntegrity = read(v242ClockIntegrityPath);
 
 verifyPolicies(v17, v17Path);
 verifyPolicies(v19, v19Path);
@@ -123,5 +127,19 @@ assert(/apply_payroll_adjustment_v240/i.test(v24Adjustment) && /payroll_item_rub
 assert(/'2\.4\.0'/i.test(v24Adjustment), "A release 2.4.0 deve ser registrada.");
 assert(/create\s+or\s+replace\s+function\s+public\.create_payroll_rule_version_v240/i.test(v24RuleVersion), "Novas regras devem versionar e encerrar a vigência anterior de forma transacional.");
 assert(/effective_until\s*=\s*starts_on\s*-\s*1/i.test(v24RuleVersion), "A nova regra deve encerrar a anterior sem apagar histórico.");
+for (const [filename, sql] of [
+  [v241PayrollFixPath, v241PayrollFix],
+  [v242ClockIntegrityPath, v242ClockIntegrity]
+]) {
+  assert(/^\s*begin\s*;/im.test(sql) && /^\s*commit\s*;/im.test(sql), `${filename}: o hotfix deve ser transacional.`);
+  assert(!/\btruncate\b|\bdrop\s+(table|column)\b/i.test(sql), `${filename}: não pode truncar nem remover tabelas/colunas.`);
+  assert(!/\b(delete\s+from|update)\s+public\.(employees|time_entries|employee_salary_history|branches)\b/i.test(sql), `${filename}: não pode apagar/alterar funcionários, pontos, salários ou filiais.`);
+  assert(!/\bpin_hash\b|\bpin_code\b/i.test(sql), `${filename}: não pode acessar PIN ou pin_hash.`);
+}
+assert(/create\s+or\s+replace\s+function\s+public\.replace_payroll_v240/i.test(v241PayrollFix), "A v2.4.1 deve corrigir a folha transacional.");
+assert(/closure_checklist[\s\S]*coalesce/i.test(v241PayrollFix), "A v2.4.1 deve normalizar o checklist obrigatório.");
+assert(/create\s+or\s+replace\s+function\s+public\.register_time_entry_v242/i.test(v242ClockIntegrity), "A v2.4.2 deve registrar o ponto de forma atômica.");
+assert(/employee_branch_authorizations[\s\S]*work_schedules/i.test(v242ClockIntegrity), "A v2.4.2 deve aceitar autorização explícita ou escala publicada.");
+assert(/pg_advisory_xact_lock/i.test(v242ClockIntegrity), "A v2.4.2 deve serializar batidas concorrentes.");
 
-console.log("Migrations até v2.4 verificadas: atualização incremental, folha/rubricas transacionais, banco de horas imutável e funcionários, salários, pontos, PINs, filiais e GPS preservados.");
+console.log("Migrations até v2.4.2 verificadas: escala/filial/ponto integrados e funcionários, salários, pontos, PINs, filiais e GPS preservados.");

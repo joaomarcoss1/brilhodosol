@@ -10,6 +10,7 @@ import { EmptyState, LoadingState, ToastMessage } from "@/components/ui/feedback
 import { DesktopTableShell, MobileCardList, Stepper } from "@/components/ui/mobile";
 import { Field, Input, Select, Textarea } from "@/components/ui/field";
 import { adminFetch, downloadAdminFile } from "@/lib/client/admin-api";
+import { buildResourceSavePayload } from "@/lib/client/resource-payload";
 
 export type ResourceField = {
   name: string;
@@ -269,8 +270,12 @@ export function ResourceManager({
     setError("");
     setMessage("");
     try {
-      const body = editing ? { ...form, id: editing.id } : { ...form };
-      omitFieldNamesOnSave.forEach((field) => { delete (body as Record<string, unknown>)[field]; });
+      const body = buildResourceSavePayload({
+        fields,
+        form,
+        editingId: editing?.id,
+        omitFieldNames: omitFieldNamesOnSave
+      });
       await adminFetch(endpoint, {
         method: editing ? "PUT" : "POST",
         body: JSON.stringify(body)

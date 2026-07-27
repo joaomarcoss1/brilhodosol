@@ -4,8 +4,16 @@ export function ok<T>(data: T, init?: ResponseInit) {
   return NextResponse.json(data, init);
 }
 
-export function fail(message: string, status = 400, details?: unknown) {
-  const payload: { error: string; details?: unknown } = { error: message };
+export function fail(
+  message: string,
+  status = 400,
+  details?: unknown,
+  publicMetadata?: Record<string, unknown>
+) {
+  const payload: { error: string; details?: unknown; [key: string]: unknown } = {
+    error: message,
+    ...(publicMetadata || {})
+  };
   if (process.env.NODE_ENV !== "production" && details !== undefined) payload.details = details;
   return NextResponse.json(payload, { status });
 }

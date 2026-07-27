@@ -29,6 +29,35 @@ function getPosition(): Promise<GeolocationPosition> {
   });
 }
 
+async function readResponseData(response: Response) {
+  const text = await response.text();
+  if (!text) {
+    return {
+      error: response.ok
+        ? "O servidor respondeu sem os dados esperados."
+        : `O servidor não concluiu a solicitação (HTTP ${response.status}).`
+    };
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {
+      error: `O servidor retornou uma resposta inválida (HTTP ${response.status}). Atualize a página e tente novamente.`
+    };
+  }
+}
+
+function requestErrorMessage(error: unknown, fallback: string) {
+  if (!(error instanceof Error)) return fallback;
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(error.message)) {
+    return "Sem conexão com o servidor. Confira a internet e tente novamente; nenhuma batida foi duplicada.";
+  }
+  if (/abort|timeout/i.test(error.message)) {
+    return "O servidor demorou para responder. Aguarde alguns segundos e tente novamente.";
+  }
+  return error.message || fallback;
+}
+
 function LocationChip({ state, distance }: { state: GeoState; distance?: number }) {
   const label =
     state === "searching"
@@ -126,12 +155,13 @@ export function ClockPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ employeeId: employee.id, pin })
       });
-      const data = await response.json();
+      const data = await readResponseData(response);
       if (!response.ok) throw new Error(data.error || "Não foi possível validar o PIN.");
+      if (data.clockBranch?.id) setBranchId(data.clockBranch.id);
       setState(data);
       setMessage("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erro ao carregar estado.");
+      setError(requestErrorMessage(err, "Erro ao carregar os dados da jornada."));
     } finally {
       setLoading(false);
     }
@@ -162,13 +192,16 @@ export function ClockPage() {
           idempotencyKey: `${employee.id}:${action}:${Date.now()}:${Math.random().toString(36).slice(2)}`
         })
       });
-      const data = await response.json();
+      const data = await readResponseData(response);
       if (response.status === 202 && data.requiresJustification) {
         setPendingAction(action);
         setMessage(data.message || (data.can_clock_in ? "GPS confirmado." : "GPS ainda não está apto para ponto."));
         return;
       }
-      if (!response.ok) throw new Error(data.error || "Não foi possível registrar o ponto.");
+      if (!response.ok) {
+        if (data.requiredBranch?.id) setBranchId(data.requiredBranch.id);
+        throw new Error(data.error || `O registro não foi concluído (HTTP ${response.status}).`);
+      }
       setGeoState((data.insideAllowedRadius || data.inside_radius) ? "inside" : "outside");
       setLastConfirmation({
         action,
@@ -177,7 +210,7 @@ export function ClockPage() {
         accuracyMeters: data.accuracyMeters,
         radiusMeters: data.radiusMeters,
         status: data.status,
-        branchName: branches.find((branch) => branch.id === branchId)?.name || employee.branch_name || "Filial",
+        branchName: data.branch?.name || state?.clockBranch?.name || branches.find((branch) => branch.id === branchId)?.name || employee.branch_name || "Filial",
         timestamp: new Date().toISOString()
       });
       setMessage(`${data.confirmation} Distância: ${data.distanceMeters}m. Precisão GPS: ${data.accuracyMeters || "não informada"}m.`);
@@ -186,7 +219,7 @@ export function ClockPage() {
       await loadState();
     } catch (err) {
       setGeoState(err instanceof Error && err.message.toLowerCase().includes("denied") ? "denied" : "idle");
-      setError(err instanceof Error ? err.message : "Erro ao registrar ponto.");
+      setError(requestErrorMessage(err, "Não foi possível concluir o registro do ponto."));
       setMessage("");
     } finally {
       setLoading(false);
@@ -214,7 +247,7 @@ export function ClockPage() {
           gpsAccuracyMeters: Math.round(position.coords.accuracy || 0),
         }),
       });
-      const data = await response.json();
+      const data = await readResponseData(response);
       if (!response.ok) throw new Error(data.error || "Não foi possível testar o GPS.");
       setGeoState((data.insideAllowedRadius || data.inside_radius) ? "inside" : "outside");
       setLastConfirmation({
@@ -230,7 +263,7 @@ export function ClockPage() {
       setMessage(data.message || (data.can_clock_in ? "GPS confirmado." : "GPS ainda não está apto para ponto."));
     } catch (err) {
       setGeoState(err instanceof Error && err.message.toLowerCase().includes("denied") ? "denied" : "idle");
-      setError(err instanceof Error ? err.message : "Erro ao testar GPS.");
+      setError(requestErrorMessage(err, "Erro ao testar o GPS."));
       setMessage("");
     } finally {
       setLoading(false);
@@ -286,8 +319,13 @@ export function ClockPage() {
                 <h2 className="text-2xl font-black text-brand-900">{nextLabel}</h2>
                 <p className="mt-1 flex items-center gap-1 text-xs font-semibold text-brand-700">
                   <MapPin className="h-3.5 w-3.5" />
-                  {selectedBranch?.name || state.employee?.branch_name || "Filial selecionada"}
+                  {state.clockBranch?.name || selectedBranch?.name || state.employee?.branch_name || "Filial selecionada"}
                 </p>
+                {state.clockBranch?.source === "schedule" ? (
+                  <p className="mt-1 text-xs font-bold text-brand-700">
+                    Filial definida automaticamente pela escala publicada
+                  </p>
+                ) : null}
               </div>
               <Badge tone="green">{state.today}</Badge>
             </div>

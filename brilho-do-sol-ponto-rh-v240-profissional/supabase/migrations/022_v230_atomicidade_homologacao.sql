@@ -1,5 +1,4 @@
 -- Brilho do Sol Ponto e RH v2.3.0
--- CORREÇÃO: alias reservado "authorization" substituído por "branch_auth".
 -- MIGRAÇÃO ESTRITAMENTE INCREMENTAL.
 -- Não remove, recria, trunca nem atualiza funcionários, PINs, salários, pontos,
 -- folhas, filiais, endereços ou coordenadas GPS existentes.
