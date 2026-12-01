@@ -1,26 +1,24 @@
 import { NextRequest } from "next/server";
 import { actionLabels } from "@/lib/constants";
 import {
-
   calculateDistanceMeters,
-  dateKeyInTimezone,
   getNextActions,
+  getNextActionsForJourney,
   isOutOfOrder,
-  minutesSinceMidnight,
-  nowIso,
   parseTimeToMinutes
 } from "@/lib/calculations";
-import { fetchOperationalHolidays } from "@/lib/services/holiday-operations";
-import { computeEarlyLeaveFromJourney, computeLateFromJourney, resolveExpectedJourney } from "@/lib/services/schedule-engine";
+import { mapClockPersistenceError, resolveClockBranch } from "@/lib/services/clock-registration";
+import { computeEarlyLeaveFromJourney, computeLateFromJourney } from "@/lib/services/schedule-engine";
+import { loadClockContext } from "@/lib/server/clock-context";
 import { getSupabaseAdmin } from "@/lib/server/db";
 import { fail, ok, readJson } from "@/lib/server/http";
 import { assertPin, getGenericPinErrorMessage, getPinBlockMessage, isPinTemporarilyBlocked, recordPinAttempt, verifyPin } from "@/lib/server/pin";
 import { getSystemSettings } from "@/lib/server/settings";
 import type { TimeAction } from "@/types/domain";
+import type { SupabaseClient } from "@supabase/supabase-js";
 
-const actions = ["start_shift", "start_lunch", "end_lunch", "end_shift"];
+const actions = ["start_shift", "start_lunch", "end_lunch", "start_break", "end_break", "end_shift"];
 
-const clockRateLimiter = new Map<string, { count: number; resetAt: number }>();
 const CLOCK_RATE_LIMIT_WINDOW_MS = 2 * 60 * 1000;
 const CLOCK_RATE_LIMIT_MAX = 5;
 
@@ -28,19 +26,24 @@ function clientIp(request: NextRequest) {
   return (request.headers.get("x-forwarded-for") || request.headers.get("x-real-ip") || "unknown").split(",")[0].trim();
 }
 
-function checkClockRateLimit(request: NextRequest, employeeId: string) {
-  const now = Date.now();
-  const key = `${employeeId}:${clientIp(request)}`;
-  const current = clockRateLimiter.get(key);
-  if (!current || current.resetAt <= now) {
-    clockRateLimiter.set(key, { count: 1, resetAt: now + CLOCK_RATE_LIMIT_WINDOW_MS });
+async function checkClockRateLimit(supabase: SupabaseClient, request: NextRequest, employeeId: string) {
+  const since = new Date(Date.now() - CLOCK_RATE_LIMIT_WINDOW_MS).toISOString();
+  const { count, error } = await supabase
+    .from("pin_attempt_logs")
+    .select("id", { count: "exact", head: true })
+    .eq("employee_id", employeeId)
+    .eq("ip_address", clientIp(request))
+    .in("reason", ["clock_register", "invalid_pin_register"])
+    .gte("created_at", since);
+  // Se a consulta de controle falhar, o ponto não pode ser recusado por isso:
+  // o bloqueio por PIN incorreto continua ativo logo em seguida.
+  if (error) {
+    console.error("[clock-register] Falha ao consultar limite de tentativas", { message: error.message });
     return null;
   }
-  if (current.count >= CLOCK_RATE_LIMIT_MAX) {
+  if (Number(count || 0) >= CLOCK_RATE_LIMIT_MAX) {
     return fail("Muitas tentativas de registro. Aguarde alguns minutos e tente novamente.", 429);
   }
-  current.count += 1;
-  clockRateLimiter.set(key, current);
   return null;
 }
 
@@ -63,14 +66,14 @@ export async function POST(request: NextRequest) {
     const action = body.action;
     const pin = assertPin(body.pin);
     if (!employeeId) return fail("Selecione um funcionário.", 400);
-    const rateLimitError = checkClockRateLimit(request, employeeId);
+    const supabase = getSupabaseAdmin();
+    const rateLimitError = await checkClockRateLimit(supabase, request, employeeId);
     if (rateLimitError) return rateLimitError;
     if (!action || !actions.includes(action)) return fail("Ação de ponto inválida.", 400);
     if (!Number.isFinite(body.latitude) || !Number.isFinite(body.longitude)) {
       return fail("Não foi possível capturar sua localização. Ative o GPS e tente novamente.", 400);
     }
 
-    const supabase = getSupabaseAdmin();
     const settings = await getSystemSettings(supabase);
     const { data: employee, error: employeeError } = await supabase
       .from("employees")
@@ -95,13 +98,42 @@ export async function POST(request: NextRequest) {
     });
     if (!validPin) return fail(getGenericPinErrorMessage(), 401);
 
-    const today = dateKeyInTimezone();
-    const selectedBranchId = body.branchId || employee.branch_id;
-    let branch = (employee.branches as any) || null;
+    // Toda recusa depois do PIN validado fica registrada com um código, para o RH
+    // conseguir ver no log por que um funcionário não conseguiu bater o ponto.
+    const reject = async (code: string, message: string, status: number, details?: unknown) => {
+      await recordPinAttempt({
+        supabase,
+        employeeId: employee.id,
+        attemptedName: code,
+        headers: request.headers,
+        deviceInfo: request.headers.get("user-agent"),
+        success: true,
+        reason: "clock_rejected"
+      });
+      return fail(message, status, details, { code });
+    };
 
-    if (selectedBranchId !== employee.branch_id) {
+    const context = await loadClockContext({
+      supabase,
+      employee: employee as any
+    });
+    const {
+      today,
+      timestamp,
+      workPeriodReference,
+      journey,
+      registeredMinutesNow
+    } = context;
+    const branchDecision = resolveClockBranch({
+      employeeBranchId: employee.branch_id,
+      requestedBranchId: body.branchId,
+      journey
+    });
+    const selectedBranchId = branchDecision.requiredBranchId;
+
+    if (selectedBranchId !== employee.branch_id && !branchDecision.followsPublishedSchedule) {
       if (settings.allow_different_branch_with_authorization === false) {
-        return fail("Ponto em filial diferente está desativado nas configurações.", 403);
+        return reject("BRANCH_DIFFERENT_DISABLED", "Ponto em filial diferente está desativado nas configurações.", 403);
       }
       const { data: authorization, error: authError } = await supabase
         .from("employee_branch_authorizations")
@@ -111,72 +143,117 @@ export async function POST(request: NextRequest) {
         .eq("active", true)
         .lte("starts_on", today)
         .gte("ends_on", today)
+        .limit(1)
         .maybeSingle();
 
-      if (authError) return fail("Erro ao validar autorização temporária de filial.", 500, authError.message);
-      if (!authorization) return fail("Você não está autorizado a bater ponto nesta filial hoje.", 403);
-      const { data: authorizedBranch, error: branchError } = await supabase
-        .from("branches")
-        .select("*")
-        .eq("id", selectedBranchId)
-        .eq("active", true)
-        .maybeSingle();
-      if (branchError) return fail("Erro ao buscar filial autorizada.", 500, branchError.message);
-      branch = authorizedBranch;
+      if (authError) return reject("BRANCH_AUTH_QUERY_FAILED", "Erro ao validar autorização temporária de filial.", 500, authError.message);
+      if (!authorization) return reject("BRANCH_NOT_AUTHORIZED", "Você não está autorizado a bater ponto nesta filial hoje.", 403);
     }
 
-    if (!branch?.active) return fail("Filial inativa ou não encontrada.", 404);
+    const { data: scheduledBranch, error: branchError } = await supabase
+      .from("branches")
+      .select("*")
+      .eq("id", selectedBranchId)
+      .eq("active", true)
+      .maybeSingle();
+    if (branchError) return reject("BRANCH_QUERY_FAILED", "Erro ao buscar a filial definida para o ponto.", 500, branchError.message);
+    let branch = scheduledBranch;
+    if (!branch?.active) return reject("BRANCH_INACTIVE", "Filial inativa ou não encontrada.", 404);
 
-    if (branch.geofence_enabled === false) return fail("Esta filial está sem geofence ativa. Peça ao RH para configurar a localização no mapa.", 409);
+    if (branch.geofence_enabled === false) return reject("BRANCH_GEOFENCE_DISABLED", "Esta filial está sem geofence ativa. Peça ao RH para configurar a localização no mapa.", 409);
     if (!Number.isFinite(Number(branch.latitude)) || !Number.isFinite(Number(branch.longitude))) {
-      return fail("Filial sem geolocalização configurada. Configure no mapa antes de permitir pontos.", 409);
+      return reject("BRANCH_WITHOUT_GPS", "Filial sem geolocalização configurada. Configure no mapa antes de permitir pontos.", 409);
     }
     if (settings.block_clock_without_confirmed_branch_gps !== false) {
       const branchGpsReady = Boolean((branch as any).gps_ready) || (branch as any).geolocation_status === "confirmed";
       if (!branchGpsReady) {
-        return fail("A localização desta filial ainda não foi confirmada pelo RH. Valide a unidade no painel Filiais antes de liberar o ponto.", 409);
+        return reject("BRANCH_GPS_NOT_CONFIRMED", "A localização desta filial ainda não foi confirmada pelo RH. Valide a unidade no painel Filiais antes de liberar o ponto.", 409);
       }
     }
-    const distance = calculateDistanceMeters(Number(body.latitude), Number(body.longitude), Number(branch.latitude), Number(branch.longitude));
-    const allowedRadius = Number(branch.allowed_radius_meters || settings.default_radius_meters || 900);
-    const inside = distance <= allowedRadius;
+    let distance = calculateDistanceMeters(Number(body.latitude), Number(body.longitude), Number(branch.latitude), Number(branch.longitude));
+    let allowedRadius = Number(branch.allowed_radius_meters || settings.default_radius_meters || 900);
+    let inside = distance <= allowedRadius;
+    // Se a escala manda o funcionário para outra filial, mas ele está dentro do
+    // raio da filial do próprio cadastro, o ponto é aceito na filial do cadastro
+    // e enviado para revisão. Antes ele era recusado e ficava sem registro.
+    let branchDivergesFromSchedule = false;
+    if (!inside && branch.id !== employee.branch_id) {
+      const { data: homeBranch } = await supabase
+        .from("branches")
+        .select("*")
+        .eq("id", employee.branch_id)
+        .eq("active", true)
+        .maybeSingle();
+      const homeHasGps =
+        homeBranch &&
+        homeBranch.geofence_enabled !== false &&
+        Number.isFinite(Number(homeBranch.latitude)) &&
+        Number.isFinite(Number(homeBranch.longitude)) &&
+        (settings.block_clock_without_confirmed_branch_gps === false ||
+          Boolean((homeBranch as any).gps_ready) ||
+          (homeBranch as any).geolocation_status === "confirmed");
+      if (homeHasGps) {
+        const homeDistance = calculateDistanceMeters(Number(body.latitude), Number(body.longitude), Number(homeBranch.latitude), Number(homeBranch.longitude));
+        const homeRadius = Number(homeBranch.allowed_radius_meters || settings.default_radius_meters || 900);
+        if (homeDistance <= homeRadius) {
+          branch = homeBranch;
+          distance = homeDistance;
+          allowedRadius = homeRadius;
+          inside = true;
+          branchDivergesFromSchedule = true;
+        }
+      }
+    }
     const gpsAccuracy = Number.isFinite(Number(body.gpsAccuracyMeters)) ? Math.round(Number(body.gpsAccuracyMeters)) : null;
     const maxAccuracy = Number(settings.max_gps_accuracy_meters || 100);
     const poorAccuracy = Boolean(gpsAccuracy && gpsAccuracy > maxAccuracy);
-    const timestamp = nowIso();
     const deviceInfo = body.deviceInfo || request.headers.get("user-agent") || "dispositivo não identificado";
-    const [schedulesResult, holidays] = await Promise.all([
+    const weekday = new Date(`${workPeriodReference}T12:00:00Z`).getUTCDay();
+    const [{ data: operationException, error: exceptionError }, { data: operationHours, error: operationHoursError }] = await Promise.all([
       supabase
-        .from("work_schedules")
-        .select("*")
-        .eq("employee_id", employee.id)
-        .eq("active", true)
-        .lte("effective_from", today)
-        .or(`effective_until.is.null,effective_until.gte.${today}`),
-      fetchOperationalHolidays({
-        supabase,
-        startDate: today,
-        endDate: today,
-        branchIds: [selectedBranchId]
-      })
+        .from("branch_operating_exceptions")
+        .select("is_closed,internal_open_time,internal_close_time,crosses_midnight")
+        .eq("branch_id", branch.id)
+        .eq("exception_date", workPeriodReference)
+        .maybeSingle(),
+      supabase
+        .from("branch_operating_hours")
+        .select("is_closed,internal_open_time,internal_close_time,crosses_midnight")
+        .eq("branch_id", branch.id)
+        .eq("weekday", weekday)
+        .lte("effective_from", workPeriodReference)
+        .or(`effective_until.is.null,effective_until.gte.${workPeriodReference}`)
+        .order("effective_from", { ascending: false })
+        .limit(1)
+        .maybeSingle()
     ]);
-    if (schedulesResult.error) return fail("Erro ao buscar escala do funcionário.", 500, schedulesResult.error.message);
-    const schedules = schedulesResult.data || [];
-    const journey = resolveExpectedJourney({
-      employee,
-      dateKey: today,
-      schedules: (schedules || []) as any,
-      holidays: holidays as any
-    });
+    if (exceptionError || operationHoursError) return reject("BRANCH_HOURS_QUERY_FAILED", "Erro ao validar o horário operacional da filial.", 500, exceptionError?.message || operationHoursError?.message);
+    const branchOperation = operationException || operationHours;
+    if (action === "start_shift" && branchOperation?.is_closed) {
+      return reject("BRANCH_CLOSED", "A filial está marcada como fechada nesta data. Solicite ao gestor uma correção de escala antes de iniciar a jornada.", 409);
+    }
+    const journeyStartMinutes = parseTimeToMinutes(journey.expected_start_time);
+    const journeyEndMinutes = parseTimeToMinutes(journey.expected_end_time) + (journey.ends_next_day ? 24 * 60 : 0);
+    const registeredJourneyMinutes = registeredMinutesNow +
+      (journey.ends_next_day && registeredMinutesNow < journeyStartMinutes ? 24 * 60 : 0);
+    const outsideClockWindow =
+      journey.expected &&
+      (
+        registeredJourneyMinutes < journeyStartMinutes - Number(settings.clock_before_shift_minutes || 120) ||
+        registeredJourneyMinutes > journeyEndMinutes + Number(settings.clock_after_shift_minutes || 120)
+      );
+    let outsideBranchOperation = false;
+    if (branchOperation && !branchOperation.is_closed && branchOperation.internal_open_time && branchOperation.internal_close_time) {
+      const operationStart = parseTimeToMinutes(branchOperation.internal_open_time);
+      const operationEnd = parseTimeToMinutes(branchOperation.internal_close_time) + (branchOperation.crosses_midnight ? 24 * 60 : 0);
+      const operationRegistered = registeredMinutesNow + (branchOperation.crosses_midnight && registeredMinutesNow < operationStart ? 24 * 60 : 0);
+      outsideBranchOperation = operationRegistered < operationStart || operationRegistered > operationEnd;
+    }
+    if (outsideClockWindow && settings.clock_outside_window_policy === "block") {
+      return reject("OUTSIDE_CLOCK_WINDOW", "O registro está fora da janela autorizada para esta jornada. Procure o gerente para solicitar uma exceção.", 403);
+    }
 
-    const { data: todayEntries, error: todayError } = await supabase
-      .from("time_entries")
-      .select("*")
-      .eq("employee_id", employee.id)
-      .eq("entry_date", today)
-      .order("entry_timestamp", { ascending: true });
-
-    if (todayError) return fail("Erro ao buscar registros do dia.", 500, todayError.message);
+    const todayEntries = context.entries;
 
     const normalizedIdempotencyKey = body.idempotencyKey && /^[a-zA-Z0-9:_-]{12,120}$/.test(body.idempotencyKey) ? body.idempotencyKey : null;
     if (normalizedIdempotencyKey) {
@@ -185,7 +262,7 @@ export async function POST(request: NextRequest) {
         .select("*")
         .eq("idempotency_key", normalizedIdempotencyKey)
         .maybeSingle();
-      if (repeatedError) return fail("Erro ao verificar tentativa de ponto.", 500, repeatedError.message);
+      if (repeatedError) return reject("IDEMPOTENCY_QUERY_FAILED", "Erro ao verificar tentativa de ponto.", 500, repeatedError.message);
       if (repeatedEntry) {
         return ok({
           entry: repeatedEntry,
@@ -195,22 +272,31 @@ export async function POST(request: NextRequest) {
           accuracyMeters: repeatedEntry.gps_accuracy_meters,
           insideAllowedRadius: repeatedEntry.inside_allowed_radius,
           status: repeatedEntry.status,
-          next: getNextActions(todayEntries || [])
+          next: getNextActionsForJourney(todayEntries || [], journey)
         });
       }
     }
 
-    const duplicatedAction = (todayEntries || []).find((entry: any) => entry.action === action && ["valid", "pending_review", "adjusted"].includes(entry.status));
+    const repeatedBreakAction = action === "start_break" || action === "end_break";
+    const duplicatedAction = !repeatedBreakAction && (todayEntries || []).find((entry: any) => entry.action === action && ["valid", "pending_review", "adjusted"].includes(entry.status));
     if (duplicatedAction) {
-      return fail("Este ponto já foi registrado hoje.", 409);
+      return reject("ALREADY_REGISTERED", "Este ponto já foi registrado hoje.", 409);
     }
+    const completedBreaks = (todayEntries || []).filter((entry: any) => entry.action === "end_break" && ["valid", "pending_review", "adjusted"].includes(entry.status)).length;
+    const plannedAdditionalBreaks = journey.schedule_breaks.filter((item) => item.break_type !== "main_meal").length;
+    const maximumAdditionalBreaks = plannedAdditionalBreaks || 1;
+    if (action === "start_break" && completedBreaks >= maximumAdditionalBreaks) {
+      return reject("BREAKS_EXHAUSTED", "Todos os intervalos adicionais previstos para esta jornada já foram registrados.", 409);
+    }
+    const breakSequence = action === "start_break" || action === "end_break" ? completedBreaks + 1 : null;
 
     const baseEntry = {
       employee_id: employee.id,
       branch_id: branch.id,
       action,
       entry_timestamp: timestamp,
-      entry_date: today,
+      entry_date: workPeriodReference,
+      work_period_reference: workPeriodReference,
       latitude: body.latitude,
       longitude: body.longitude,
       distance_meters: distance,
@@ -241,7 +327,27 @@ export async function POST(request: NextRequest) {
       expected_daily_minutes: journey.expected_daily_minutes,
       expected_lunch_minutes: journey.expected_lunch_minutes,
       expected_lunch_start_time: journey.expected_lunch_start_time || null,
-      expected_lunch_end_time: journey.expected_lunch_end_time || null
+      expected_lunch_end_time: journey.expected_lunch_end_time || null,
+      applied_schedule_id: journey.schedule_id || null,
+      schedule_snapshot: {
+        schedule_id: journey.schedule_id || null,
+        source: journey.source,
+        branch_id: journey.branch_id,
+        work_period_reference: workPeriodReference,
+        expected: journey.expected,
+        expected_start_time: journey.expected_start_time,
+        expected_end_time: journey.expected_end_time,
+        expected_daily_minutes: journey.expected_daily_minutes,
+        expected_lunch_minutes: journey.expected_lunch_minutes,
+        expected_lunch_start_time: journey.expected_lunch_start_time || null,
+        expected_lunch_end_time: journey.expected_lunch_end_time || null,
+        ends_next_day: journey.ends_next_day,
+        entry_tolerance_minutes: journey.entry_tolerance_minutes ?? null,
+        exit_tolerance_minutes: journey.exit_tolerance_minutes ?? null,
+        overtime_allowed: journey.overtime_allowed ?? null,
+        breaks: journey.schedule_breaks
+      },
+      break_sequence: breakSequence
     };
 
     if (poorAccuracy && settings.block_poor_gps_accuracy === true) {
@@ -252,7 +358,7 @@ export async function POST(request: NextRequest) {
         review_flags: ["gps_impreciso", "poor_gps_accuracy"],
         schedule_compliance_status: "blocked"
       });
-      return fail(`A precisão do GPS está acima do limite permitido (${gpsAccuracy}m > ${maxAccuracy}m). Ative alta precisão e tente novamente.`, 403);
+      return reject("GPS_POOR_ACCURACY", `A precisão do GPS está acima do limite permitido (${gpsAccuracy}m > ${maxAccuracy}m). Ative alta precisão e tente novamente.`, 403);
     }
 
     if (!inside && !settings.allow_outside_radius_review) {
@@ -263,7 +369,7 @@ export async function POST(request: NextRequest) {
         review_flags: ["ponto_fora_do_raio", "outside_radius"],
         schedule_compliance_status: "blocked"
       });
-      return fail(`Você está a ${distance}m da filial. O raio permitido é ${allowedRadius}m.`, 403);
+      return reject("OUTSIDE_RADIUS", `Você está a ${distance}m da filial ${branch.name}. O raio permitido é ${allowedRadius}m.`, 403);
     }
 
     if (isOutOfOrder(action, todayEntries || [])) {
@@ -275,7 +381,8 @@ export async function POST(request: NextRequest) {
         schedule_compliance_status: "blocked"
       });
       const next = getNextActions(todayEntries || []);
-      return fail(
+      return reject(
+        "OUT_OF_ORDER",
         next.recommended
           ? `Ação fora de ordem. Próximo ponto esperado: ${actionLabels[next.recommended]}.`
           : "O expediente de hoje já foi encerrado.",
@@ -287,18 +394,21 @@ export async function POST(request: NextRequest) {
     let earlyLeaveMinutes = 0;
     const reviewFlags: string[] = inside ? [] : ["ponto_fora_do_raio", "outside_radius"];
     if (poorAccuracy) reviewFlags.push("gps_impreciso", "poor_gps_accuracy");
-    const registeredMinutes = minutesSinceMidnight(new Date(timestamp));
+    if (outsideClockWindow) reviewFlags.push("fora_da_janela_da_escala");
+    if (outsideBranchOperation) reviewFlags.push("fora_horario_operacional_filial");
+    if (branchDivergesFromSchedule) reviewFlags.push("filial_divergente_da_escala");
+    const registeredMinutes = registeredMinutesNow;
     if (action === "start_shift") {
-      lateMinutes = computeLateFromJourney(journey, registeredMinutes, Number(settings.late_tolerance_minutes || 15));
+      lateMinutes = computeLateFromJourney(journey, registeredMinutes, Number(journey.entry_tolerance_minutes ?? settings.late_tolerance_minutes ?? 15));
       if (lateMinutes > 0) reviewFlags.push("atraso_com_justificativa");
     }
     if (action === "end_shift") {
-      earlyLeaveMinutes = computeEarlyLeaveFromJourney(journey, registeredMinutes, Number(settings.early_leave_tolerance_minutes || 15));
+      earlyLeaveMinutes = computeEarlyLeaveFromJourney(journey, registeredMinutes, Number(journey.exit_tolerance_minutes ?? settings.early_leave_tolerance_minutes ?? 15));
       if (earlyLeaveMinutes > 0) reviewFlags.push("saida_antecipada_com_justificativa");
     }
 
     let lunchVariationMinutes = 0;
-    let scheduleComplianceStatus: "not_evaluated" | "ok" | "late" | "early_leave" | "lunch_early" | "lunch_late" | "lunch_long" | "journey_incomplete" = "not_evaluated";
+    let scheduleComplianceStatus: "not_evaluated" | "ok" | "late" | "early_leave" | "lunch_early" | "lunch_late" | "lunch_long" | "break_early" | "break_late" | "break_long" | "journey_incomplete" = "not_evaluated";
     const lunchTolerance = Number(settings.lunch_tolerance_minutes || settings.late_tolerance_minutes || 15);
     if (action === "start_shift" && lateMinutes > 0) scheduleComplianceStatus = "late";
     if (action === "end_shift" && earlyLeaveMinutes > 0) scheduleComplianceStatus = "early_leave";
@@ -321,8 +431,9 @@ export async function POST(request: NextRequest) {
       }
       const lunchStart = (todayEntries || []).find((entry: any) => entry.action === "start_lunch" && ["valid", "pending_review", "adjusted"].includes(entry.status));
       if (lunchStart?.entry_timestamp && journey.expected_lunch_minutes) {
-        const lunchStartMinutes = minutesSinceMidnight(new Date(lunchStart.entry_timestamp));
-        const lunchDuration = registeredMinutes - lunchStartMinutes;
+        const lunchDuration = Math.max(0, Math.round(
+          (new Date(timestamp).getTime() - new Date(lunchStart.entry_timestamp).getTime()) / 60000
+        ));
         const lunchOver = lunchDuration - Number(journey.expected_lunch_minutes || 0);
         if (lunchOver > lunchTolerance) {
           lunchVariationMinutes = Math.max(lunchVariationMinutes, lunchOver);
@@ -331,10 +442,56 @@ export async function POST(request: NextRequest) {
         }
       }
     }
+    const plannedBreak = breakSequence
+      ? journey.schedule_breaks
+          .filter((item) => item.break_type !== "main_meal")
+          .find((item) => Number(item.sequence || 0) === breakSequence)
+      : null;
+    if (action === "start_break" && plannedBreak) {
+      const expectedStart = plannedBreak.expected_start_time
+        ? parseTimeToMinutes(plannedBreak.expected_start_time)
+        : plannedBreak.flexible_start_from
+          ? parseTimeToMinutes(plannedBreak.flexible_start_from)
+          : null;
+      const latestStart = plannedBreak.flexible_start_until
+        ? parseTimeToMinutes(plannedBreak.flexible_start_until)
+        : expectedStart;
+      if (expectedStart !== null && expectedStart - registeredMinutes > lunchTolerance) {
+        lunchVariationMinutes = expectedStart - registeredMinutes;
+        scheduleComplianceStatus = "break_early";
+        reviewFlags.push("pausa_adicional_antecipada");
+      } else if (latestStart !== null && registeredMinutes - latestStart > lunchTolerance) {
+        lunchVariationMinutes = registeredMinutes - latestStart;
+        scheduleComplianceStatus = "break_late";
+        reviewFlags.push("pausa_adicional_atrasada");
+      }
+    }
+    if (action === "end_break" && plannedBreak) {
+      const breakStart = [...(todayEntries || [])].reverse().find((entry: any) =>
+        entry.action === "start_break" &&
+        Number(entry.break_sequence || 0) === breakSequence &&
+        ["valid", "pending_review", "adjusted"].includes(entry.status)
+      );
+      if (breakStart?.entry_timestamp) {
+        const duration = Math.max(0, Math.round((new Date(timestamp).getTime() - new Date(breakStart.entry_timestamp).getTime()) / 60000));
+        const excess = duration - Number(plannedBreak.expected_minutes || 0);
+        if (excess > lunchTolerance) {
+          lunchVariationMinutes = excess;
+          scheduleComplianceStatus = "break_long";
+          reviewFlags.push("pausa_adicional_maior_que_previsto");
+        }
+      }
+    }
     if (scheduleComplianceStatus === "not_evaluated") scheduleComplianceStatus = reviewFlags.length ? "ok" : "ok";
 
-    const needsJustification = lateMinutes > 0 || earlyLeaveMinutes > 0 || ["lunch_early", "lunch_late", "lunch_long"].includes(scheduleComplianceStatus);
-    const needsReview = needsJustification || !inside || (poorAccuracy && Boolean(settings.require_review_on_poor_gps_accuracy));
+    const needsJustification = lateMinutes > 0 || earlyLeaveMinutes > 0 || ["lunch_early", "lunch_late", "lunch_long", "break_early", "break_late", "break_long"].includes(scheduleComplianceStatus);
+    const needsReview =
+      needsJustification ||
+      !inside ||
+      (poorAccuracy && Boolean(settings.require_review_on_poor_gps_accuracy)) ||
+      (outsideClockWindow && settings.clock_outside_window_policy === "review") ||
+      outsideBranchOperation ||
+      branchDivergesFromSchedule;
     if (needsJustification && !body.justificationText?.trim()) {
       return ok(
         {
@@ -348,15 +505,13 @@ export async function POST(request: NextRequest) {
               ? `Atraso de ${lateMinutes} minutos. Informe uma justificativa para registrar.`
               : earlyLeaveMinutes > 0
                 ? `Saída antecipada de ${earlyLeaveMinutes} minutos. Informe uma justificativa para registrar.`
-                : `Ocorrência no horário de almoço (${lunchVariationMinutes} minutos). Informe uma justificativa para registrar.`
+                : `Ocorrência em um intervalo previsto (${lunchVariationMinutes} minutos). Informe uma justificativa para registrar.`
         },
         { status: 202 }
       );
     }
 
-    const { data: entry, error: insertError } = await supabase
-      .from("time_entries")
-      .insert({
+    const finalEntryRecord = {
         ...baseEntry,
         late_minutes: lateMinutes,
         early_leave_minutes: earlyLeaveMinutes,
@@ -367,35 +522,65 @@ export async function POST(request: NextRequest) {
         status: needsReview ? "pending_review" : "valid",
         occurrence_review_status: needsReview ? "pending_review" : "approved",
         review_flags: reviewFlags
-      })
-      .select("*")
-      .single();
+      };
+    const { data: registration, error: insertError } = await supabase.rpc("register_time_entry_v242", {
+      entry_record: finalEntryRecord
+    });
 
     if (insertError) {
-      if ((insertError as any).code === "23505") {
-        return fail("Este ponto já foi registrado hoje.", 409, insertError.message);
-      }
-      return fail("Não foi possível registrar o ponto.", 500, insertError.message);
+      const mappedError = mapClockPersistenceError(insertError);
+      console.error("[clock-register] Falha transacional", {
+        code: insertError.code,
+        message: insertError.message,
+        employeeId: employee.id,
+        branchId: branch.id,
+        scheduleId: journey.schedule_id || null,
+        action
+      });
+      return reject(mappedError.code, mappedError.message, mappedError.status, insertError.message);
     }
+    const entryId = registration?.entry_id;
+    const { data: entry, error: reloadError } = await supabase
+      .from("time_entries")
+      .select("*")
+      .eq("id", entryId)
+      .single();
+    if (reloadError || !entry) return fail("O ponto foi recebido, mas não pôde ser recarregado.", 500, reloadError?.message);
 
     const { data: refreshedEntries } = await supabase
       .from("time_entries")
       .select("*")
       .eq("employee_id", employee.id)
-      .eq("entry_date", today)
+      .eq("entry_date", workPeriodReference)
       .order("entry_timestamp", { ascending: true });
 
     return ok({
       entry,
-      confirmation: !inside ? `${actionLabels[action]} registrado e enviado para revisão.` : `${actionLabels[action]} registrado com sucesso.`,
+      confirmation: registration?.repeated
+        ? "Este ponto já havia sido recebido. Mantivemos o primeiro registro."
+        : !inside ? `${actionLabels[action]} registrado e enviado para revisão.` : `${actionLabels[action]} registrado com sucesso.`,
       distanceMeters: distance,
       radiusMeters: allowedRadius,
       accuracyMeters: gpsAccuracy,
       insideAllowedRadius: inside,
       status: entry.status,
-      next: getNextActions(refreshedEntries || [])
+      next: getNextActionsForJourney(refreshedEntries || [], journey),
+      branch: {
+        id: branch.id,
+        name: branch.name,
+        selectedFromSchedule: branchDecision.followsPublishedSchedule,
+        automaticallyAdjusted: branchDecision.branchChangedBySchedule
+      }
     });
   } catch (error) {
-    return fail(error instanceof Error ? error.message : "Erro inesperado.", 500);
+    const message = error instanceof Error ? error.message : "Erro inesperado.";
+    if (/PIN válido|Corpo JSON inválido/i.test(message)) return fail(message, 400);
+    console.error("[clock-register] Falha inesperada", { message });
+    return fail(
+      "O serviço de ponto encontrou uma instabilidade antes de concluir o registro. Tente novamente; se persistir, informe o gerente.",
+      500,
+      message,
+      { code: "CLOCK_UNEXPECTED_FAILURE" }
+    );
   }
 }

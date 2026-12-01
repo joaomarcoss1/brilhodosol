@@ -10,6 +10,7 @@ import { EmptyState, LoadingState, ToastMessage } from "@/components/ui/feedback
 import { DesktopTableShell, MobileCardList, Stepper } from "@/components/ui/mobile";
 import { Field, Input, Select, Textarea } from "@/components/ui/field";
 import { adminFetch, downloadAdminFile } from "@/lib/client/admin-api";
+import { buildResourceSavePayload } from "@/lib/client/resource-payload";
 
 export type ResourceField = {
   name: string;
@@ -65,7 +66,13 @@ export function ResourceManager({
   exportFileBase,
   omitFieldNamesOnSave = EMPTY_OMIT_FIELDS,
   serverPagination = false,
-  pageSize = 25
+  pageSize = 25,
+  createLabel = "Novo registro",
+  editTitle = "Editar registro",
+  createTitle = "Novo registro",
+  saveLabel = "Salvar registro",
+  allowEdit = true,
+  allowDeactivate = true
 }: {
   title: string;
   description?: string;
@@ -81,6 +88,12 @@ export function ResourceManager({
   omitFieldNamesOnSave?: string[];
   serverPagination?: boolean;
   pageSize?: number;
+  createLabel?: string;
+  editTitle?: string;
+  createTitle?: string;
+  saveLabel?: string;
+  allowEdit?: boolean;
+  allowDeactivate?: boolean;
 }) {
   const [items, setItems] = useState<any[]>([]);
   const [options, setOptions] = useState<Record<string, Array<{ label: string; value: string }>>>({});
@@ -257,8 +270,12 @@ export function ResourceManager({
     setError("");
     setMessage("");
     try {
-      const body = editing ? { ...form, id: editing.id } : { ...form };
-      omitFieldNamesOnSave.forEach((field) => { delete (body as Record<string, unknown>)[field]; });
+      const body = buildResourceSavePayload({
+        fields,
+        form,
+        editingId: editing?.id,
+        omitFieldNames: omitFieldNamesOnSave
+      });
       await adminFetch(endpoint, {
         method: editing ? "PUT" : "POST",
         body: JSON.stringify(body)
@@ -295,7 +312,7 @@ export function ResourceManager({
         <SectionTitle title={title} description={description} />
         <Button onClick={startCreate} className="sm:mt-3">
           <Plus className="h-4 w-4" />
-          Novo registro
+          {createLabel}
         </Button>
       </div>
       {message ? <ToastMessage>{message}</ToastMessage> : null}
@@ -305,7 +322,7 @@ export function ResourceManager({
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <p className="text-xs font-black uppercase tracking-[0.16em] text-brand-700">{editing ? "Edição" : "Cadastro"}</p>
-              <h2 className="text-xl font-black text-slate-950">{editing ? "Editar registro" : "Novo registro"}</h2>
+              <h2 className="text-xl font-black text-slate-950">{editing ? editTitle : createTitle}</h2>
             </div>
             <Button variant="ghost" size="sm" onClick={() => setShowForm(false)}>
               <X className="h-4 w-4" />
@@ -387,7 +404,7 @@ export function ResourceManager({
           <div className="admin-action-row mt-4 mobile-stack-actions">
             <Button onClick={save} loading={saving} disabled={saving}>
               <Save className="h-4 w-4" />
-              Salvar
+              {saveLabel}
             </Button>
             <Button variant="ghost" onClick={() => setShowForm(false)} disabled={saving}>
               Cancelar
@@ -456,12 +473,12 @@ export function ResourceManager({
                       </div>
                     ))}
                   </div>
-                  <div className="mt-4 grid grid-cols-2 gap-2">
-                    <Button variant="ghost" size="sm" onClick={() => startEdit(item)}>
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {allowEdit ? <Button variant="ghost" size="sm" onClick={() => startEdit(item)}>
                       <Edit3 className="h-4 w-4" />
                       Editar
-                    </Button>
-                    {"active" in item && item.active ? (
+                    </Button> : null}
+                    {allowDeactivate && "active" in item && item.active ? (
                       <Button variant="ghost" size="sm" onClick={() => setConfirmDeactivation(item)} aria-label="Desativar registro">
                         <Power className="h-4 w-4" />
                         Desativar
@@ -494,11 +511,11 @@ export function ResourceManager({
                         ))}
                         <td className="px-3 py-3">
                           <div className="admin-action-row">
-                            <Button variant="ghost" size="sm" onClick={() => startEdit(item)}>
+                            {allowEdit ? <Button variant="ghost" size="sm" onClick={() => startEdit(item)}>
                               <Edit3 className="h-4 w-4" />
                               Editar
-                            </Button>
-                            {"active" in item && item.active ? (
+                            </Button> : null}
+                            {allowDeactivate && "active" in item && item.active ? (
                               <Button variant="ghost" size="sm" onClick={() => setConfirmDeactivation(item)} aria-label="Desativar registro">
                                 <Power className="h-4 w-4" />
                                 Desativar

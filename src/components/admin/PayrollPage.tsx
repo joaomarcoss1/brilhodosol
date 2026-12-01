@@ -17,8 +17,12 @@ const closedStatuses = new Set(["closed", "closed_with_exceptions", "paid"]);
 const statusLabels: Record<string, string> = {
   draft: "Prévia",
   incomplete_preview: "Prévia incompleta",
+  attendance_pending: "Ponto pendente",
+  calculated: "Calculada",
   checking: "Em conferência",
   ready: "Pronta",
+  hr_approved: "Aprovada pelo RH",
+  financial_approved: "Aprovada pelo financeiro",
   reviewed: "Revisada",
   closed: "Fechada",
   closed_with_exceptions: "Fechada com exceção",
@@ -42,6 +46,11 @@ export function PayrollPage() {
   const [closureReview, setClosureReview] = useState<any | null>(null);
   const [reopenReason, setReopenReason] = useState("");
   const [adminProfile, setAdminProfile] = useState<any | null>(null);
+  const [eventOptions, setEventOptions] = useState<any[]>([]);
+  const [eventEntries, setEventEntries] = useState<any[]>([]);
+  const [eventForm, setEventForm] = useState({ employee_id: "", event_id: "", quantity: "1", reference_value: "0", calculated_value: "", notes: "" });
+  const [reconciliations, setReconciliations] = useState<any[]>([]);
+  const [reconciliationForm, setReconciliationForm] = useState({ source_name: "Contabilidade", source_total: "", notes: "" });
   const [branchLoading, setBranchLoading] = useState(true);
   const [branchError, setBranchError] = useState("");
 
@@ -92,6 +101,14 @@ export function PayrollPage() {
       if (id) {
         setItems(data.items || []);
         setSelected(id);
+        const [eventsData, entriesData, reconciliationData] = await Promise.all([
+          adminFetch<any>("/api/admin/payroll-events?status=active"),
+          adminFetch<any>(`/api/admin/payroll-event-entries?payrollId=${id}`),
+          adminFetch<any>(`/api/admin/payroll-reconciliations?payrollId=${id}`)
+        ]);
+        setEventOptions((eventsData.payrollEvents || []).filter((event: any) => event.homologation_status === "homologated"));
+        setEventEntries(entriesData.payrollEventEntries || []);
+        setReconciliations(reconciliationData.reconciliations || []);
       }
       setError("");
     } catch (err) {
@@ -162,19 +179,9 @@ export function PayrollPage() {
   function beginItemEdit(item: any) {
     setSelectedItem(item);
     setItemEdit({
-      expected_work_days: item.expected_work_days,
-      worked_days: item.worked_days,
-      approved_absences: item.approved_absences,
-      discounted_absences: item.discounted_absences,
-      total_late_minutes: item.total_late_minutes,
-      total_early_leave_minutes: item.total_early_leave_minutes,
-      overtime_minutes: item.overtime_minutes,
-      extra_days: item.extra_days,
-      absence_discount_amount: item.absence_discount_amount,
-      overtime_amount: item.overtime_amount,
-      extra_day_amount: item.extra_day_amount,
-      final_amount: item.final_amount,
-      notes: item.notes || ""
+      adjustment_amount: "",
+      adjustment_reason: "",
+      notes: ""
     });
   }
 
@@ -189,6 +196,61 @@ export function PayrollPage() {
       await load(selected);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao ajustar item.");
+    }
+  }
+
+  async function addPayrollEventEntry() {
+    if (!selected) return;
+    setLoading(true);
+    setError("");
+    try {
+      const selectedEvent = eventOptions.find((event) => event.id === eventForm.event_id);
+      await adminFetch("/api/admin/payroll-event-entries", {
+        method: "POST",
+        body: JSON.stringify({
+          payroll_period_id: selected,
+          employee_id: eventForm.employee_id,
+          event_id: eventForm.event_id,
+          quantity: Number(eventForm.quantity || 1),
+          reference_value: Number(eventForm.reference_value || 0),
+          calculated_value: selectedEvent?.calculation_type === "manual" ? Number(eventForm.calculated_value || 0) : undefined,
+          origin: "manual",
+          notes: eventForm.notes || null
+        })
+      });
+      setEventForm({ employee_id: "", event_id: "", quantity: "1", reference_value: "0", calculated_value: "", notes: "" });
+      setMessage("Evento lançado. Recalcule a folha para atualizar rubricas e totais.");
+      const entriesData = await adminFetch<any>(`/api/admin/payroll-event-entries?payrollId=${selected}`);
+      setEventEntries(entriesData.payrollEventEntries || []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erro ao lançar evento.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function reconcilePayroll() {
+    if (!selected) return;
+    setLoading(true);
+    setError("");
+    try {
+      await adminFetch("/api/admin/payroll-reconciliations", {
+        method: "POST",
+        body: JSON.stringify({
+          payroll_period_id: selected,
+          source_name: reconciliationForm.source_name,
+          source_total: Number(reconciliationForm.source_total),
+          notes: reconciliationForm.notes
+        })
+      });
+      setReconciliationForm({ source_name: "Contabilidade", source_total: "", notes: "" });
+      const data = await adminFetch<any>(`/api/admin/payroll-reconciliations?payrollId=${selected}`);
+      setReconciliations(data.reconciliations || []);
+      setMessage("Conciliação registrada e comparada com o total atual da folha.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erro ao conciliar folha.");
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -218,24 +280,27 @@ export function PayrollPage() {
   const summary = useMemo(() => items.reduce(
     (acc, item) => {
       acc.total += Number(item.final_amount || 0);
-      acc.discounts += Number(item.absence_discount_amount || 0);
-      acc.extras += Number(item.overtime_amount || 0) + Number(item.extra_day_amount || 0);
+      acc.discounts += Number(item.total_discounts ?? (Number(item.absence_discount_amount || 0) + Number(item.event_discounts_amount || 0)));
+      acc.extras += Number(item.overtime_amount || 0) + Number(item.extra_day_amount || 0) + Number(item.event_earnings_amount || 0);
       acc.overtime += Number(item.overtime_minutes || 0);
-      acc.gross += Number(item.base_salary || item.salary_amount || item.monthly_salary || 0);
+      acc.gross += Number(item.gross_earnings ?? item.base_salary ?? item.salary_amount ?? item.monthly_salary ?? 0);
       return acc;
     },
     { total: 0, discounts: 0, extras: 0, overtime: 0, gross: 0 }
   ), [items]);
-  const isIncompletePreview = period?.status === "incomplete_preview";
+  const isIncompletePreview = ["incomplete_preview", "attendance_pending"].includes(period?.status);
   const hasPendingHolidayDecision = Boolean(
     period?.closure_snapshot?.reasons?.some?.((reason: any) => reason.key === "pending_holiday_decisions" && Number(reason.count || 0) > 0)
   );
   const statusTone = period?.status === "paid" ? "green" : closedStatuses.has(period?.status) ? "blue" : isIncompletePreview ? "red" : period ? "yellow" : "neutral";
   const statusLabel = period ? statusLabels[period.status] || period.status : "Selecione uma folha";
   const isMaster = Boolean(adminProfile?.is_master || adminProfile?.role === "master_admin");
-  const canManagePayroll = Boolean(adminProfile?.can_manage_payroll || adminProfile?.canViewFinancialData || adminProfile?.can_view_financial);
-  const canReview = Boolean(period && canManagePayroll && !closedStatuses.has(period.status) && period.status !== "reviewed");
-  const canClose = Boolean(period && canManagePayroll && !closedStatuses.has(period.status) && period.status !== "incomplete_preview");
+  const canManagePayroll = Boolean(adminProfile?.can_manage_payroll);
+  const canStartChecking = Boolean(period && canManagePayroll && ["draft", "calculated", "attendance_pending", "incomplete_preview", "reopened"].includes(period.status));
+  const canMarkReady = Boolean(period && canManagePayroll && period.status === "checking");
+  const canApproveHr = Boolean(period && canManagePayroll && ["calculated", "ready"].includes(period.status));
+  const canApproveFinancial = Boolean(period && isMaster && period.status === "hr_approved");
+  const canClose = Boolean(period && canManagePayroll && (period.status === "financial_approved" || period.status === "reviewed" || (period.status === "incomplete_preview" && isMaster)));
   const canCloseWithException = Boolean(period && period.status === "incomplete_preview" && isMaster && !hasPendingHolidayDecision);
   const canMarkPaid = Boolean(period && canManagePayroll && ["closed", "closed_with_exceptions"].includes(period.status));
   const canReopen = Boolean(period && ["closed", "closed_with_exceptions", "paid"].includes(period.status) && isMaster);
@@ -251,8 +316,8 @@ export function PayrollPage() {
             <BrandMark />
             <div className="mt-5 max-w-3xl">
               <p className="inline-flex rounded-full bg-sun-50 px-3 py-1 text-[10px] font-black uppercase tracking-[0.16em] text-brand-800 ring-1 ring-sun-200">Módulo financeiro administrativo</p>
-              <h1 className="mt-3 text-[1.85rem] font-black leading-tight tracking-[-0.05em] text-brand-950 sm:text-4xl">Folha de pagamento</h1>
-              <p className="mt-2 text-sm font-semibold leading-6 text-slate-700 sm:text-base">Página corporativa para conferência, fechamento, exportação e pagamento da folha, com dados reais do Supabase e identidade visual Brilho do Sol.</p>
+              <h1 className="mt-3 text-[1.85rem] font-black leading-tight tracking-[-0.05em] text-brand-950 sm:text-4xl">Prévia de folha gerencial</h1>
+              <p className="mt-2 text-sm font-semibold leading-6 text-slate-700 sm:text-base">Conferência administrativa de jornadas, adicionais e descontos estimados. Valores legais de INSS, FGTS e IRRF exigem validação contábil profissional.</p>
             </div>
           </div>
           <div className="payroll-status-clean grid gap-3 rounded-[1.35rem] border border-brand-100 bg-brand-950 p-4 text-white shadow-[0_18px_50px_rgba(6,67,32,0.18)]">
@@ -282,7 +347,7 @@ export function PayrollPage() {
           </div>
           {criticalCount > 0 ? <Badge tone="red"><AlertTriangle className="mr-1 inline h-3 w-3" /> {criticalCount} crítica(s)</Badge> : selected ? <Badge tone="green"><CheckCircle2 className="mr-1 inline h-3 w-3" /> Sem crítica carregada</Badge> : <Badge tone="neutral">Aguardando folha</Badge>}
         </div>
-        <Stepper steps={["Período", "Prévia", "Checklist", "Conferência", "Exportação", "Fechamento", "Pagamento"]} current={period?.status === "paid" ? 6 : closedStatuses.has(period?.status) ? 5 : selected ? 3 : 0} />
+        <Stepper steps={["Período", "Cálculo", "Conferência", "Aprovação RH", "Financeiro", "Fechamento", "Pagamento"]} current={period?.status === "paid" ? 6 : closedStatuses.has(period?.status) ? 5 : period?.status === "financial_approved" ? 4 : period?.status === "hr_approved" ? 3 : ["checking", "ready"].includes(period?.status) ? 2 : selected ? 1 : 0} />
       </Card>
       <div className="grid gap-4 xl:grid-cols-[420px_1fr]">
         <div className="grid content-start gap-4">
@@ -290,7 +355,7 @@ export function PayrollPage() {
             <div className="mb-4 flex items-center gap-3">
               <span className="grid h-11 w-11 place-items-center rounded-2xl bg-brand-600 text-white"><WalletCards className="h-5 w-5" /></span>
               <div>
-                <h2 className="font-black text-slate-950">Gerar nova folha</h2>
+                <h2 className="font-black text-slate-950">Gerar nova prévia</h2>
                 <p className="text-xs font-semibold text-slate-500">Preencha o período e gere a prévia.</p>
               </div>
             </div>
@@ -323,13 +388,13 @@ export function PayrollPage() {
                 <Field label="Fim"><Input type="date" value={form.end_date} onChange={(event) => setForm({ ...form, end_date: event.target.value })} /></Field>
               </div>
               <Field label="Observações"><Textarea value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })} /></Field>
-              <Button loading={loading} disabled={loading || branchLoading || Boolean(branchError) || branches.length === 0} onClick={generate}><Plus className="h-4 w-4" />Gerar folha</Button>
+              <Button loading={loading} disabled={loading || branchLoading || Boolean(branchError) || branches.length === 0} onClick={generate}><Plus className="h-4 w-4" />Gerar prévia</Button>
             </div>
           </Card>
           <Card>
             <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <h2 className="font-black text-slate-950">Folhas criadas</h2>
+                <h2 className="font-black text-slate-950">Prévias criadas</h2>
                 <p className="text-xs font-semibold text-slate-500">Filtre por matriz/filial, status ou dia de pagamento.</p>
               </div>
               <Button size="sm" variant="ghost" onClick={() => load(undefined, periodFilters)} loading={loading}><RefreshCw className="h-4 w-4" /></Button>
@@ -337,7 +402,7 @@ export function PayrollPage() {
             <div className="mb-3 grid gap-2 sm:grid-cols-2">
               <Field label="Filial/Matriz"><Select disabled={branchLoading || Boolean(branchError)} value={periodFilters.branchId} onChange={(event) => setPeriodFilters({ ...periodFilters, branchId: event.target.value })}><option value="">Todas as unidades</option>{branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</Select></Field>
               <Field label="Dia pgto."><Select value={periodFilters.paymentDay} onChange={(event) => setPeriodFilters({ ...periodFilters, paymentDay: event.target.value })}><option value="">Todos</option>{[5, 10, 15, 20, 25, 30].map((day) => <option key={day} value={day}>Dia {day}</option>)}</Select></Field>
-              <Field label="Status"><Select value={periodFilters.status} onChange={(event) => setPeriodFilters({ ...periodFilters, status: event.target.value })}><option value="">Todos</option><option value="draft">Prévia</option><option value="incomplete_preview">Prévia incompleta</option><option value="reviewed">Revisada</option><option value="closed">Fechada</option><option value="closed_with_exceptions">Fechada com exceção</option><option value="paid">Paga</option></Select></Field>
+              <Field label="Status"><Select value={periodFilters.status} onChange={(event) => setPeriodFilters({ ...periodFilters, status: event.target.value })}><option value="">Todos</option><option value="incomplete_preview">Prévia incompleta</option><option value="attendance_pending">Ponto pendente</option><option value="calculated">Calculada</option><option value="checking">Em conferência</option><option value="ready">Pronta</option><option value="hr_approved">Aprovada pelo RH</option><option value="financial_approved">Aprovada pelo financeiro</option><option value="closed">Fechada</option><option value="closed_with_exceptions">Fechada com exceção</option><option value="paid">Paga</option></Select></Field>
               <Button className="self-end" variant="secondary" onClick={() => load(undefined, periodFilters)}>Aplicar filtros</Button>
             </div>
             <div className="grid max-h-[460px] gap-2 overflow-auto pr-1">
@@ -362,7 +427,10 @@ export function PayrollPage() {
             </div>
             {selected ? (
               <div className="admin-action-row">
-                {canReview ? <Button variant="ghost" size="sm" onClick={() => updateStatus("reviewed")} loading={loading} disabled={loading}>Revisar</Button> : null}
+                {canStartChecking ? <Button variant="ghost" size="sm" onClick={() => updateStatus("checking")} loading={loading} disabled={loading}>Iniciar conferência</Button> : null}
+                {canMarkReady ? <Button variant="ghost" size="sm" onClick={() => updateStatus("ready")} loading={loading} disabled={loading}>Conferência concluída</Button> : null}
+                {canApproveHr ? <Button variant="secondary" size="sm" onClick={() => updateStatus("hr_approved")} loading={loading} disabled={loading}>Aprovar RH</Button> : null}
+                {canApproveFinancial ? <Button variant="secondary" size="sm" onClick={() => updateStatus("financial_approved")} loading={loading} disabled={loading}><ShieldCheck className="h-4 w-4" />Aprovar financeiro</Button> : null}
                 {canClose ? <Button variant="ghost" size="sm" onClick={() => updateStatus("closed")} loading={loading} disabled={loading}><Lock className="h-4 w-4" />Fechar</Button> : null}
                 {canCloseWithException ? <Button variant="secondary" size="sm" onClick={() => setClosureReview({ requiresClosureReview: true, allowMasterOverride: true, message: "Prévia incompleta: informe justificativa no fechamento com exceção.", checklist: [] })} loading={loading} disabled={loading}><ShieldCheck className="h-4 w-4" />Fechar com exceção</Button> : null}
                 {canMarkPaid ? <Button variant="ghost" size="sm" onClick={() => updateStatus("paid")} loading={loading} disabled={loading}>Marcar paga</Button> : null}
@@ -385,8 +453,8 @@ export function PayrollPage() {
             <div className="mb-4 rounded-3xl border-2 border-red-200 bg-red-50 p-4 text-red-950">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                 <div>
-                  <h3 className="text-lg font-black">Prévia incompleta — não usar para pagamento sem conferência</h3>
-                  <p className="mt-1 text-sm font-semibold">Esta folha ainda está incompleta porque existem funcionários sem registros de ponto suficientes ou pendências críticas no período. Revise as ocorrências antes de fechar.</p>
+                  <h3 className="text-lg font-black">{period?.status === "attendance_pending" ? "Ponto pendente — resolva antes da aprovação" : "Prévia incompleta — não usar para pagamento sem conferência"}</h3>
+                  <p className="mt-1 text-sm font-semibold">Esta folha ainda tem registros, decisões ou parâmetros pendentes. Revise as ocorrências e recalcule antes de aprovar ou fechar.</p>
                 </div>
                 <Badge tone="red">Bloqueio de fechamento normal</Badge>
               </div>
@@ -423,15 +491,52 @@ export function PayrollPage() {
               )}
             </div>
           ) : null}
+          {selected && !closedStatuses.has(period?.status) ? (
+            <div className="mb-4 rounded-3xl border border-brand-200 bg-brand-50/70 p-4">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                <div><h3 className="font-black text-brand-950">Lançamentos da competência</h3><p className="mt-1 text-sm font-semibold text-brand-800">Inclua somente rubricas homologadas. O valor é recalculado no servidor e entra na folha após usar “Recalcular”.</p></div>
+                <Badge tone="green">{eventEntries.length} lançamento(s)</Badge>
+              </div>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                <Field label="Funcionário"><Select value={eventForm.employee_id} onChange={(event) => setEventForm({ ...eventForm, employee_id: event.target.value })}><option value="">Selecione</option>{items.map((item) => <option key={item.employee_id} value={item.employee_id}>{item.employee_name}</option>)}</Select></Field>
+                <Field label="Rubrica homologada"><Select value={eventForm.event_id} onChange={(event) => setEventForm({ ...eventForm, event_id: event.target.value })}><option value="">Selecione</option>{eventOptions.map((event) => <option key={event.id} value={event.id}>{event.code} — {event.name}</option>)}</Select></Field>
+                <Field label="Quantidade"><Input type="number" step="0.01" value={eventForm.quantity} onChange={(event) => setEventForm({ ...eventForm, quantity: event.target.value })} /></Field>
+                <Field label="Valor de referência"><Input type="number" step="0.01" value={eventForm.reference_value} onChange={(event) => setEventForm({ ...eventForm, reference_value: event.target.value })} /></Field>
+                {eventOptions.find((event) => event.id === eventForm.event_id)?.calculation_type === "manual" ? <Field label="Valor manual"><Input type="number" step="0.01" value={eventForm.calculated_value} onChange={(event) => setEventForm({ ...eventForm, calculated_value: event.target.value })} /></Field> : null}
+                <Field label="Observação"><Input value={eventForm.notes} onChange={(event) => setEventForm({ ...eventForm, notes: event.target.value })} /></Field>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2"><Button size="sm" disabled={!eventForm.employee_id || !eventForm.event_id || loading} loading={loading} onClick={addPayrollEventEntry}>Adicionar lançamento</Button><span className="text-xs font-bold text-brand-800">Rubricas em rascunho não aparecem aqui.</span></div>
+            </div>
+          ) : null}
+          {selected ? (
+            <div className="mb-4 rounded-3xl border border-slate-200 bg-white p-4">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                <div><h3 className="font-black text-slate-950">Conciliação com a contabilidade</h3><p className="mt-1 text-sm font-semibold text-slate-600">Compare o líquido do sistema com o total externo antes do pagamento.</p></div>
+                <Badge tone={reconciliations[0]?.status === "matched" ? "green" : reconciliations.length ? "yellow" : "neutral"}>{reconciliations[0]?.status || "sem conciliação"}</Badge>
+              </div>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <Field label="Origem"><Input value={reconciliationForm.source_name} onChange={(event) => setReconciliationForm({ ...reconciliationForm, source_name: event.target.value })} /></Field>
+                <Field label="Total externo"><Input type="number" step="0.01" value={reconciliationForm.source_total} onChange={(event) => setReconciliationForm({ ...reconciliationForm, source_total: event.target.value })} /></Field>
+                <Field label="Observação"><Input value={reconciliationForm.notes} onChange={(event) => setReconciliationForm({ ...reconciliationForm, notes: event.target.value })} /></Field>
+                <Button className="self-end" disabled={!reconciliationForm.source_total || loading} loading={loading} onClick={reconcilePayroll}>Comparar totais</Button>
+              </div>
+              {reconciliations.length ? <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{reconciliations.slice(0, 6).map((item) => <div key={item.id} className="rounded-2xl bg-slate-50 p-3 text-sm font-bold"><div className="flex justify-between gap-3"><span>{item.source_name}</span><Badge tone={item.status === "matched" ? "green" : item.status === "explained" ? "yellow" : "red"}>{item.status}</Badge></div><p className="mt-2 text-slate-600">Externo {formatMoney(item.source_total)} • sistema {formatMoney(item.system_total)}</p><p className={Number(item.difference) === 0 ? "text-brand-700" : "text-red-700"}>Diferença {formatMoney(item.difference)}</p></div>)}</div> : null}
+            </div>
+          ) : null}
           {selectedItem ? (
             <div className="mb-4 rounded-3xl border border-amber-200 bg-amber-50 p-4">
-              <h3 className="font-black text-amber-950">Ajuste financeiro antes do fechamento</h3>
-              <p className="mt-1 text-sm text-amber-900">{selectedItem.employee_name} • ajustes ficam registrados em auditoria.</p>
-              <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                {[["worked_days", "Dias trabalhados"], ["discounted_absences", "Faltas descontadas"], ["total_late_minutes", "Atrasos (min)"], ["total_early_leave_minutes", "Saídas ant. (min)"], ["overtime_minutes", "Horas extras (min)"], ["extra_days", "Dias extras"], ["absence_discount_amount", "Desconto faltas"], ["overtime_amount", "Valor hora extra"], ["extra_day_amount", "Valor dia extra"], ["final_amount", "Valor final"]].map(([key, label]) => <Field key={key} label={label}><Input value={itemEdit[key] ?? ""} type="number" onChange={(event) => setItemEdit({ ...itemEdit, [key]: event.target.value })} /></Field>)}
-                <Field label="Observação"><Textarea value={itemEdit.notes || ""} onChange={(event) => setItemEdit({ ...itemEdit, notes: event.target.value })} /></Field>
+              <h3 className="font-black text-amber-950">Memória de cálculo e ajuste autorizado</h3>
+              <p className="mt-1 text-sm text-amber-900">{selectedItem.employee_name} • os valores calculados não são sobrescritos; cada ajuste vira uma rubrica auditável.</p>
+              <div className="mt-3 grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+                {(selectedItem.rubrics || []).map((rubric: any) => <div key={rubric.id || rubric.line_key} className="rounded-2xl border border-amber-100 bg-white p-3"><div className="flex items-start justify-between gap-3"><div><p className="text-xs font-black uppercase text-slate-500">{rubric.code}</p><strong className="text-sm text-slate-950">{rubric.name}</strong></div><Badge tone={rubric.nature === "discount" ? "red" : rubric.nature === "earning" ? "green" : "neutral"}>{formatMoney(rubric.amount)}</Badge></div><p className="mt-2 text-xs font-semibold text-slate-500">Qtd. {rubric.quantity} • base {formatMoney(rubric.calculation_base)} • {rubric.rule_version || "sem versão"}</p></div>)}
+                {!selectedItem.rubrics?.length ? <div className="rounded-2xl bg-white p-3 text-sm font-bold text-amber-900">Sem rubricas detalhadas. Recalcule esta folha após aplicar as migrations v2.4.</div> : null}
               </div>
-              <div className="admin-action-row mt-4 mobile-stack-actions"><Button onClick={saveItemEdit}>Salvar ajuste</Button><Button variant="ghost" onClick={() => setSelectedItem(null)}>Cancelar</Button></div>
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                <Field label="Valor do ajuste (+ crédito / − desconto)"><Input value={itemEdit.adjustment_amount ?? ""} type="number" step="0.01" onChange={(event) => setItemEdit({ ...itemEdit, adjustment_amount: event.target.value })} /></Field>
+                <Field label="Justificativa obrigatória"><Textarea value={itemEdit.adjustment_reason || ""} placeholder="Explique a origem e a autorização do ajuste." onChange={(event) => setItemEdit({ ...itemEdit, adjustment_reason: event.target.value })} /></Field>
+                <Field label="Observação interna"><Textarea value={itemEdit.notes || ""} onChange={(event) => setItemEdit({ ...itemEdit, notes: event.target.value })} /></Field>
+              </div>
+              <div className="admin-action-row mt-4 mobile-stack-actions"><Button disabled={!itemEdit.adjustment_amount || String(itemEdit.adjustment_reason || "").trim().length < 12} onClick={saveItemEdit}>Registrar rubrica de ajuste</Button><Button variant="ghost" onClick={() => setSelectedItem(null)}>Cancelar</Button></div>
             </div>
           ) : null}
           <MobileCardList>
@@ -461,7 +566,7 @@ export function PayrollPage() {
             <div className="admin-table-shell">
               <table className="w-full min-w-[1180px] table-fixed text-left text-sm payroll-table-premium">
                 <thead><tr className="bg-brand-800 text-xs uppercase tracking-[0.08em] text-white"><th className="p-3">Funcionário</th><th className="p-3">Filial</th><th className="p-3">Previstos</th><th className="p-3">Trabalhados</th><th className="p-3">Faltas desc.</th><th className="p-3">Atrasos</th><th className="p-3">Hora extra</th><th className="p-3">Descontos</th><th className="p-3">Acréscimos</th><th className="p-3">Final</th><th className="p-3">Financeiro</th></tr></thead>
-                <tbody>{items.map((item) => <tr key={item.id} className="border-b border-slate-100 odd:bg-white even:bg-brand-50/40 transition hover:bg-sun-50/60"><td className="p-3 font-bold">{item.employee_name}</td><td className="p-3">{item.branch_name}</td><td className="p-3">{item.expected_work_days}</td><td className="p-3">{item.worked_days}</td><td className="p-3">{item.discounted_absences}</td><td className="p-3">{minutesToHourText(item.total_late_minutes)}</td><td className="p-3">{minutesToHourText(item.overtime_minutes)}</td><td className="p-3">{formatMoney(item.absence_discount_amount)}</td><td className="p-3">{formatMoney(Number(item.overtime_amount || 0) + Number(item.extra_day_amount || 0))}</td><td className="p-3 font-black text-brand-800">{formatMoney(item.final_amount)}</td><td className="p-3"><Button size="sm" variant="ghost" onClick={() => beginItemEdit(item)} disabled={!canEditItems}>Editar</Button></td></tr>)}{!items.length ? <tr><td className="p-10 text-center text-slate-500" colSpan={11}>Selecione ou gere uma folha para visualizar os itens financeiros.</td></tr> : null}</tbody>
+                <tbody>{items.map((item) => <tr key={item.id} className="border-b border-slate-100 odd:bg-white even:bg-brand-50/40 transition hover:bg-sun-50/60"><td className="p-3 font-bold">{item.employee_name}</td><td className="p-3">{item.branch_name}</td><td className="p-3">{item.expected_work_days}</td><td className="p-3">{item.worked_days}</td><td className="p-3">{item.discounted_absences}</td><td className="p-3">{minutesToHourText(item.total_late_minutes)}</td><td className="p-3">{minutesToHourText(item.overtime_minutes)}</td><td className="p-3">{formatMoney(Number(item.absence_discount_amount || 0) + Number(item.event_discounts_amount || 0))}</td><td className="p-3">{formatMoney(Number(item.overtime_amount || 0) + Number(item.extra_day_amount || 0) + Number(item.event_earnings_amount || 0))}</td><td className="p-3 font-black text-brand-800">{formatMoney(item.final_amount)}</td><td className="p-3"><Button size="sm" variant="ghost" onClick={() => beginItemEdit(item)} disabled={!canEditItems}>Editar</Button></td></tr>)}{!items.length ? <tr><td className="p-10 text-center text-slate-500" colSpan={11}>Selecione ou gere uma folha para visualizar os itens financeiros.</td></tr> : null}</tbody>
               </table>
             </div>
           </DesktopTableShell>

@@ -1,20 +1,58 @@
 import { NextRequest } from "next/server";
 import { hasClosedPayrollForDate } from "@/lib/server/closed-periods";
 import { requireAdmin } from "@/lib/server/auth";
-import { writeAuditLog } from "@/lib/server/audit";
 import { fail, ok, readJson } from "@/lib/server/http";
 import { assertEmployeeInScope, canAccessBranch, scopeByBranch } from "@/lib/server/branch-permissions";
+import { requirePermission } from "@/lib/server/permissions";
+import {
+  computeEarlyLeaveFromJourney,
+  computeLateFromJourney,
+  fetchScheduleContext,
+  resolveExpectedJourney
+} from "@/lib/services/schedule-engine";
+import {
+  manualTimeEntryCreateSchema,
+  timeEntryAdjustmentSchema,
+  zodErrorMessage
+} from "@/lib/validation/schemas";
 
+function dateKeyInFortaleza(value: string | Date) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) throw new Error("Data/hora inválida.");
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Fortaleza",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(date);
+}
 
+function minutesInFortaleza(value: string | Date) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) throw new Error("Data/hora inválida.");
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Fortaleza",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(date);
+  const hour = Number(parts.find((part) => part.type === "hour")?.value || 0);
+  const minute = Number(parts.find((part) => part.type === "minute")?.value || 0);
+  return hour * 60 + minute;
+}
 export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
+  const permissionError = await requirePermission({ ...auth, permission: "time_entries.view" });
+  if (permissionError) return permissionError;
   const params = request.nextUrl.searchParams;
+  const page = Math.max(1, Number(params.get("page") || 1));
+  const pageSize = Math.min(200, Math.max(10, Number(params.get("pageSize") || 50)));
   let query = scopeByBranch(auth.supabase
     .from("time_entries")
-    .select("*, employees(full_name, role), branches:branches!time_entries_branch_id_fkey(name)")
+    .select("*, employees(full_name, role), branches:branches!time_entries_branch_id_fkey(name)", { count: "exact" })
     .order("entry_timestamp", { ascending: false })
-    .limit(600), auth.context, "branch_id");
+    .range((page - 1) * pageSize, page * pageSize - 1), auth.context, "branch_id");
   if (params.get("branchId")) {
     if (!canAccessBranch(auth.context, params.get("branchId"))) return fail("Você não tem acesso a esta filial.", 403);
     query = query.eq("branch_id", params.get("branchId"));
@@ -31,16 +69,22 @@ export async function GET(request: NextRequest) {
   if (params.get("occurrenceType") === "late") query = query.gt("late_minutes", 0);
   if (params.get("occurrenceType") === "early_leave") query = query.gt("early_leave_minutes", 0);
   if (params.get("occurrenceType") === "outside_radius") query = query.eq("inside_allowed_radius", false);
-  const { data, error } = await query;
+  const { data, error, count } = await query;
   if (error) return fail("Erro ao listar pontos.", 500, error.message);
-  return ok({ entries: data || [] });
+  return ok({
+    entries: data || [],
+    pagination: { page, pageSize, total: count || 0, pages: Math.max(1, Math.ceil(Number(count || 0) / pageSize)) }
+  });
 }
 
 export async function PATCH(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
-  const body = await readJson<any>(request);
-  if (!body.id) return fail("ID do ponto obrigatório.", 400);
+  const permissionError = await requirePermission({ ...auth, permission: "time_entries.adjust" });
+  if (permissionError) return permissionError;
+  const parsed = timeEntryAdjustmentSchema.safeParse(await readJson<unknown>(request));
+  if (!parsed.success) return fail(zodErrorMessage(parsed.error), 400);
+  const body = parsed.data;
 
   const { data: oldData, error: oldError } = await auth.supabase.from("time_entries").select("*").eq("id", body.id).maybeSingle();
   if (oldError || !oldData) return fail("Ponto não encontrado.", 404, oldError?.message);
@@ -57,61 +101,108 @@ export async function PATCH(request: NextRequest) {
     return fail(`Este ponto pertence à folha fechada "${closed.title}". Reabra ou gere revisão antes de alterar.`, 409);
   }
 
-  if (!body.adjustment_reason || String(body.adjustment_reason).trim().length < 5) {
-    return fail("Todo ajuste manual exige um motivo claro.", 400);
+  const action = body.action || oldData.action;
+  const entryTimestamp = body.entry_timestamp || oldData.entry_timestamp;
+  let newEntryDate: string;
+  try {
+    newEntryDate = dateKeyInFortaleza(entryTimestamp);
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : "Data/hora inválida.", 400);
   }
-
-  const payload: Record<string, unknown> = {
-    status: body.status || "adjusted",
-    adjustment_reason: body.adjustment_reason || "Ajuste manual administrativo",
-    adjusted_by: auth.context.userId,
-    adjusted_at: new Date().toISOString()
-  };
-  if (body.entry_timestamp) payload.entry_timestamp = body.entry_timestamp;
-  if (body.action) payload.action = body.action;
-  if (body.late_minutes !== undefined) payload.late_minutes = Number(body.late_minutes);
-  if (body.early_leave_minutes !== undefined) payload.early_leave_minutes = Number(body.early_leave_minutes);
-  if (body.justification_text !== undefined) payload.justification_text = body.justification_text || null;
-  if (body.review_flags) payload.review_flags = body.review_flags;
-
-  const { id: _id, created_at: _createdAt, employees: _employees, branches: _branches, ...copy } = oldData;
-  await auth.supabase
-    .from("time_entries")
-    .update({
-      status: "canceled",
-      occurrence_review_status: "cancelled",
-      adjustment_reason: `Substituído por ajuste: ${body.adjustment_reason}`,
-      adjusted_by: auth.context.userId,
-      adjusted_at: new Date().toISOString()
-    })
-    .eq("id", body.id);
-
-  const { data, error } = await auth.supabase
-    .from("time_entries")
-    .insert({
-      ...copy,
-      ...payload,
-      original_entry_id: oldData.id,
-      occurrence_review_status: body.status === "canceled" ? "cancelled" : "adjusted"
-    })
-    .select("*")
+  if (newEntryDate !== oldData.entry_date) {
+    const newDateClosed = await hasClosedPayrollForDate({
+      supabase: auth.supabase,
+      employeeId: oldData.employee_id,
+      branchId: oldData.branch_id,
+      date: newEntryDate
+    });
+    if (newDateClosed) return fail(`A nova data pertence à folha fechada "${newDateClosed.title}". Reabra antes de ajustar.`, 409);
+  }
+  const { data: employee, error: employeeError } = await auth.supabase
+    .from("employees")
+    .select("id,branch_id,work_days,expected_start_time,expected_end_time,expected_daily_minutes,expected_lunch_minutes,expected_lunch_start_time,expected_lunch_end_time")
+    .eq("id", oldData.employee_id)
     .single();
-  if (error) return fail("Erro ao ajustar ponto.", 500, error.message);
-  await writeAuditLog({ supabase: auth.supabase, context: auth.context, action: "manual_adjustment", entity: "time_entries", entityId: data.id, oldData, newData: data });
+  if (employeeError || !employee) return fail("Funcionário do ponto não foi encontrado.", 404, employeeError?.message);
+  const scheduleContext = await fetchScheduleContext({
+    supabase: auth.supabase,
+    employeeIds: [employee.id],
+    branchIds: [employee.branch_id],
+    startDate: newEntryDate,
+    endDate: newEntryDate
+  });
+  const journey = resolveExpectedJourney({
+    employee,
+    dateKey: newEntryDate,
+    schedules: scheduleContext.schedules,
+    holidays: scheduleContext.holidays
+  });
+  const registeredMinutes = minutesInFortaleza(entryTimestamp);
+  const lateMinutes = action === "start_shift"
+    ? computeLateFromJourney(journey, registeredMinutes, Number(journey.entry_tolerance_minutes ?? 15))
+    : 0;
+  const earlyLeaveMinutes = action === "end_shift"
+    ? computeEarlyLeaveFromJourney(journey, registeredMinutes, Number(journey.exit_tolerance_minutes ?? 15))
+    : 0;
+  const { data: adjustedId, error } = await auth.supabase.rpc("adjust_time_entry_v230", {
+    entry_uuid: oldData.id,
+    replacement: {
+      action,
+      entry_timestamp: entryTimestamp,
+      entry_date: newEntryDate,
+      late_minutes: lateMinutes,
+      early_leave_minutes: earlyLeaveMinutes,
+      justification_text: body.justification_text ?? oldData.justification_text ?? null,
+      review_flags: Array.isArray(body.review_flags) ? body.review_flags : ["ponto_ajustado_manual"],
+      adjustment_reason: String(body.adjustment_reason).trim(),
+      expected_start_time: journey.expected_start_time,
+      expected_end_time: journey.expected_end_time,
+      expected_daily_minutes: journey.expected_daily_minutes,
+      expected_lunch_minutes: journey.expected_lunch_minutes,
+      expected_lunch_start_time: journey.expected_lunch_start_time || null,
+      expected_lunch_end_time: journey.expected_lunch_end_time || null,
+      applied_schedule_id: journey.schedule_id || null,
+      schedule_snapshot: {
+        schedule_id: journey.schedule_id || null,
+        source: journey.source,
+        branch_id: journey.branch_id,
+        work_period_reference: newEntryDate,
+        expected: journey.expected,
+        expected_start_time: journey.expected_start_time,
+        expected_end_time: journey.expected_end_time,
+        expected_daily_minutes: journey.expected_daily_minutes,
+        expected_lunch_minutes: journey.expected_lunch_minutes,
+        expected_lunch_start_time: journey.expected_lunch_start_time || null,
+        expected_lunch_end_time: journey.expected_lunch_end_time || null,
+        ends_next_day: journey.ends_next_day,
+        breaks: journey.schedule_breaks
+      }
+    },
+    administrator_uuid: auth.context.id
+  });
+  if (error) return fail("O ajuste não foi aplicado e o ponto original foi preservado.", 500, error.message);
+  const { data, error: reloadError } = await auth.supabase.from("time_entries").select("*").eq("id", adjustedId).single();
+  if (reloadError) return fail("O ajuste foi salvo, mas não pôde ser recarregado.", 500, reloadError.message);
   return ok({ entry: data });
 }
 
 export async function POST(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
-  const body = await readJson<any>(request);
-  if (!body.employee_id || !body.branch_id || !body.action || !body.entry_timestamp || !body.adjustment_reason) {
-    return fail("Preencha funcionário, filial, ação, data/hora e motivo.", 400);
-  }
+  const permissionError = await requirePermission({ ...auth, permission: "time_entries.adjust" });
+  if (permissionError) return permissionError;
+  const parsed = manualTimeEntryCreateSchema.safeParse(await readJson<unknown>(request));
+  if (!parsed.success) return fail(zodErrorMessage(parsed.error), 400);
+  const body = parsed.data;
   const scopeError = await assertEmployeeInScope({ supabase: auth.supabase, context: auth.context, employeeId: body.employee_id });
   if (scopeError) return scopeError;
   if (!canAccessBranch(auth.context, body.branch_id)) return fail("Você não tem acesso à filial informada.", 403);
-  const entryDate = String(body.entry_timestamp).slice(0, 10);
+  let entryDate: string;
+  try {
+    entryDate = dateKeyInFortaleza(String(body.entry_timestamp));
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : "Data/hora inválida.", 400);
+  }
   const closed = await hasClosedPayrollForDate({
     supabase: auth.supabase,
     employeeId: body.employee_id,
@@ -120,33 +211,73 @@ export async function POST(request: NextRequest) {
   });
   if (closed) return fail(`Este dia pertence à folha fechada "${closed.title}". Reabra antes de adicionar ponto.`, 409);
 
-  const { data, error } = await auth.supabase
-    .from("time_entries")
-    .insert({
+  const { data: employee, error: employeeError } = await auth.supabase
+    .from("employees")
+    .select("id,branch_id,work_days,expected_start_time,expected_end_time,expected_daily_minutes,expected_lunch_minutes,expected_lunch_start_time,expected_lunch_end_time")
+    .eq("id", body.employee_id)
+    .maybeSingle();
+  if (employeeError || !employee) return fail("Funcionário não encontrado.", 404, employeeError?.message);
+
+  const scheduleContext = await fetchScheduleContext({
+    supabase: auth.supabase,
+    employeeIds: [employee.id],
+    branchIds: [body.branch_id],
+    startDate: entryDate,
+    endDate: entryDate
+  });
+  const journey = resolveExpectedJourney({
+    employee,
+    dateKey: entryDate,
+    schedules: scheduleContext.schedules,
+    holidays: scheduleContext.holidays
+  });
+  const registeredMinutes = minutesInFortaleza(body.entry_timestamp);
+  const lateMinutes = body.action === "start_shift"
+    ? computeLateFromJourney(journey, registeredMinutes, Number(journey.entry_tolerance_minutes ?? 15))
+    : 0;
+  const earlyLeaveMinutes = body.action === "end_shift"
+    ? computeEarlyLeaveFromJourney(journey, registeredMinutes, Number(journey.exit_tolerance_minutes ?? 15))
+    : 0;
+  const { data: entryId, error } = await auth.supabase.rpc("create_manual_time_entry_v230", {
+    entry_record: {
       employee_id: body.employee_id,
       branch_id: body.branch_id,
       action: body.action,
       entry_timestamp: body.entry_timestamp,
       entry_date: entryDate,
-      latitude: body.latitude || null,
-      longitude: body.longitude || null,
-      distance_meters: body.distance_meters || null,
-      inside_allowed_radius: body.inside_allowed_radius ?? true,
-      late_minutes: Number(body.late_minutes || 0),
-      early_leave_minutes: Number(body.early_leave_minutes || 0),
-      required_justification: Boolean(body.required_justification),
+      work_period_reference: entryDate,
+      late_minutes: lateMinutes,
+      early_leave_minutes: earlyLeaveMinutes,
+      required_justification: false,
       justification_text: body.justification_text || null,
-      device_info: "ajuste administrativo",
+      device_info: "lançamento administrativo",
       status: "adjusted",
       occurrence_review_status: "adjusted",
       review_flags: ["ponto_adicionado_manual"],
-      adjusted_by: auth.context.userId,
-      adjusted_at: new Date().toISOString(),
-      adjustment_reason: body.adjustment_reason
-    })
-    .select("*")
-    .single();
-  if (error) return fail("Erro ao adicionar ponto manual.", 500, error.message);
-  await writeAuditLog({ supabase: auth.supabase, context: auth.context, action: "manual_create", entity: "time_entries", entityId: data.id, newData: data });
+      adjustment_reason: body.adjustment_reason,
+      expected_start_time: journey.expected_start_time,
+      expected_end_time: journey.expected_end_time,
+      expected_daily_minutes: journey.expected_daily_minutes,
+      expected_lunch_minutes: journey.expected_lunch_minutes,
+      expected_lunch_start_time: journey.expected_lunch_start_time || null,
+      expected_lunch_end_time: journey.expected_lunch_end_time || null,
+      applied_schedule_id: journey.schedule_id || null,
+      schedule_snapshot: {
+        schedule_id: journey.schedule_id || null,
+        source: journey.source,
+        branch_id: journey.branch_id,
+        expected: journey.expected,
+        ends_next_day: journey.ends_next_day,
+        breaks: journey.schedule_breaks
+      }
+    },
+    administrator_uuid: auth.context.id
+  });
+  if (error) {
+    const status = /ordem|já existe|filial|folha fechada|jornada/i.test(error.message) ? 409 : 500;
+    return fail("O ponto manual não foi criado e nenhum registro foi alterado.", status, error.message);
+  }
+  const { data, error: reloadError } = await auth.supabase.from("time_entries").select("*").eq("id", entryId).single();
+  if (reloadError) return fail("O ponto foi criado, mas não pôde ser recarregado.", 500, reloadError.message);
   return ok({ entry: data });
 }

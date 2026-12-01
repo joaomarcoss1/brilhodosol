@@ -6,6 +6,8 @@ export const actionLabels: Record<TimeAction, string> = {
   start_shift: "Iniciar expediente",
   start_lunch: "Sair para almoço",
   end_lunch: "Voltar do almoço",
+  start_break: "Iniciar pausa adicional",
+  end_break: "Encerrar pausa adicional",
   end_shift: "Encerrar expediente"
 };
 
@@ -17,7 +19,7 @@ export const statusLabels: Record<TimeEntryStatus, string> = {
   canceled: "Cancelado"
 };
 
-export const orderedActions: TimeAction[] = ["start_shift", "start_lunch", "end_lunch", "end_shift"];
+export const orderedActions: TimeAction[] = ["start_shift", "start_break", "end_break", "start_lunch", "end_lunch", "end_shift"];
 
 export const defaultSettings = {
   late_tolerance_minutes: 15,
@@ -43,5 +45,12 @@ export const defaultSettings = {
   payroll_block_critical_pending: true,
   payroll_pdf_max_detailed_rows: 300,
   payroll_pdf_block_rows: 1500,
-  holiday_decision_notification_days: 7
+  holiday_decision_notification_days: 7,
+  default_overtime_destination: "pay",
+  hour_bank_expiration_months: 6,
+  minimum_rest_minutes: 660,
+  max_daily_minutes: 720,
+  clock_before_shift_minutes: 120,
+  clock_after_shift_minutes: 120,
+  clock_outside_window_policy: "review"
 } as const;

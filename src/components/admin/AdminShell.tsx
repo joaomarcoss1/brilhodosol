@@ -163,10 +163,17 @@ const nav = [
   },
   {
     href: "/admin/folha",
-    label: "Folha",
+    label: "Prévia de folha",
     icon: WalletCards,
     group: "folha",
     roles: ["master_admin", "admin", "admin_geral", "rh_financeiro"],
+  },
+  {
+    href: "/admin/regras-folha",
+    label: "Regras da folha",
+    icon: Settings,
+    group: "folha",
+    roles: ["master_admin", "rh_financeiro"],
   },
   {
     href: "/admin/fechamento",
@@ -174,6 +181,13 @@ const nav = [
     icon: ClipboardList,
     group: "folha",
     roles: ["master_admin", "admin", "admin_geral", "rh_financeiro"],
+  },
+  {
+    href: "/admin/eventos-folha",
+    label: "Eventos gerenciais",
+    icon: WalletCards,
+    group: "folha",
+    roles: ["master_admin", "rh_financeiro"],
   },
   {
     href: "/admin/banco-de-horas",
@@ -264,6 +278,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   );
   const [profile, setProfile] = useState<Profile | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [liveNotification, setLiveNotification] = useState<{ title: string; message: string } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -354,6 +369,28 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     };
   }, [router]);
 
+  useEffect(() => {
+    if (authState !== "ready" || !getBrowserSupabaseConfigStatus().configured) return;
+    const supabase = createBrowserSupabaseClient();
+    const channel = supabase
+      .channel(`admin-notifications-${profile?.role || "active"}`)
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "admin_notifications" }, (payload) => {
+        const row = payload.new as { title?: string; message?: string };
+        const notification = {
+          title: row.title || "Nova notificação",
+          message: row.message || "Há uma nova atualização administrativa."
+        };
+        setLiveNotification(notification);
+        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          new Notification(notification.title, { body: notification.message, icon: "/logo-brilho-do-sol.jpeg" });
+        }
+      })
+      .subscribe();
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [authState, profile?.role]);
+
   async function signOut() {
     window.sessionStorage.removeItem("bs_admin_profile");
     window.sessionStorage.removeItem("bs_admin_profile_cached_at");
@@ -370,7 +407,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     { href: "/admin", label: "Início", icon: Home },
     { href: "/admin/funcionarios", label: "Equipe", icon: Users },
     { href: "/admin/pontos", label: "Ponto", icon: ClipboardCheck },
-    { href: "/admin/folha", label: "Folha", icon: WalletCards },
+    { href: "/admin/folha", label: "Prévia de folha", icon: WalletCards },
   ].filter((item) => visibleNav.some((navItem) => navItem.href === item.href));
   const moreItems = visibleNav.filter(
     (item) => !bottomItems.some((bottom) => bottom.href === item.href),
@@ -398,6 +435,15 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen bg-[radial-gradient(circle_at_top_left,rgba(7,141,58,0.10),transparent_340px),linear-gradient(180deg,#f7faf7,#f8fafc)]">
+      {liveNotification ? (
+        <div role="status" className="fixed right-4 top-4 z-[70] max-w-sm rounded-3xl border border-brand-200 bg-white p-4 shadow-[0_20px_70px_rgba(15,23,42,0.18)]">
+          <button type="button" className="float-right rounded-full p-1 text-slate-500" onClick={() => setLiveNotification(null)} aria-label="Fechar notificação">
+            <X className="h-4 w-4" />
+          </button>
+          <p className="pr-7 text-sm font-black text-brand-900">{liveNotification.title}</p>
+          <p className="mt-1 text-sm font-semibold text-slate-600">{liveNotification.message}</p>
+        </div>
+      ) : null}
       <aside className="fixed inset-y-0 left-0 z-20 hidden w-72 border-r border-brand-100 bg-white/95 p-4 shadow-[18px_0_60px_rgba(15,23,42,0.04)] backdrop-blur lg:flex lg:flex-col">
         <BrandMark compact />
         <div className="mt-4 rounded-3xl border border-brand-100 bg-brand-50 p-3">

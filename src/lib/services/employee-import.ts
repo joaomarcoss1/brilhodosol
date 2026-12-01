@@ -1,6 +1,7 @@
 import ExcelJS from "exceljs";
 import crypto from "crypto";
 import { formatMoney } from "@/lib/format";
+import { dateKeyInTimezone } from "@/lib/calculations";
 import type { ExportTable } from "@/lib/server/exporters";
 
 export type ImportRow = {
@@ -31,6 +32,9 @@ export type ImportRow = {
   expected_end_time?: string;
   pin?: string;
   generated_pin?: string;
+  present_fields?: string[];
+  current_values?: Record<string, unknown>;
+  changes?: Array<{ field: string; current: unknown; incoming: unknown }>;
   action?: "create" | "update" | "skip";
   errors: string[];
   warnings: string[];
@@ -145,7 +149,7 @@ function money(value: unknown) {
 
 function dateValue(value: unknown) {
   if (!value) return undefined;
-  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString().slice(0, 10);
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return dateKeyInTimezone(value);
   const raw = text(value);
   if (!raw) return undefined;
   const br = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
@@ -184,10 +188,22 @@ function normalizeDailyMode(value: unknown) {
 export async function parseEmployeeImportFile(file: File): Promise<ImportRow[]> {
   const name = file.name.toLowerCase();
   const buffer = Buffer.from(await file.arrayBuffer());
-  if (name.endsWith(".csv")) return parseCsv(buffer.toString("utf8"));
-  if (name.endsWith(".xlsx") || name.endsWith(".xls")) return parseWorkbook(buffer);
-  if (name.endsWith(".pdf")) return parsePdfAssistido(buffer);
-  throw new Error("Formato não suportado. Envie Excel (.xlsx/.xls), CSV ou PDF com tabela simples.");
+  if (name.endsWith(".xls")) {
+    throw new Error("O formato Excel antigo (.xls) não é aceito com segurança. Abra o arquivo no Excel ou LibreOffice e salve como .xlsx.");
+  }
+  if (name.endsWith(".csv")) {
+    if (buffer.includes(0)) throw new Error("O arquivo não parece ser um CSV de texto válido.");
+    return parseCsv(buffer.toString("utf8"));
+  }
+  if (name.endsWith(".xlsx")) {
+    if (buffer[0] !== 0x50 || buffer[1] !== 0x4b) throw new Error("A assinatura do arquivo não corresponde a uma planilha .xlsx válida.");
+    return parseWorkbook(buffer);
+  }
+  if (name.endsWith(".pdf")) {
+    if (buffer.subarray(0, 5).toString("ascii") !== "%PDF-") throw new Error("A assinatura do arquivo não corresponde a um PDF válido.");
+    return parsePdfAssistido(buffer);
+  }
+  throw new Error("Formato não suportado. Envie Excel (.xlsx), CSV ou PDF com tabela simples.");
 }
 
 function normalizeRow(rowNumber: number, values: Record<string, unknown>): ImportRow {
@@ -200,7 +216,7 @@ function normalizeRow(rowNumber: number, values: Record<string, unknown>): Impor
   const employmentType = normalizeEmployment(values.employment_type);
   const monthlySalary = money(values.monthly_salary) ?? 0;
   const dailyRate = money(values.daily_rate);
-  const admission = dateValue(values.admission_date) || new Date().toISOString().slice(0, 10);
+  const admission = dateValue(values.admission_date) || dateKeyInTimezone();
 
   if (!fullName) errors.push("Nome completo obrigatório.");
   if (!branchName) errors.push("Filial obrigatória.");
@@ -235,6 +251,7 @@ function normalizeRow(rowNumber: number, values: Record<string, unknown>): Impor
     expected_lunch_end_time: text(values.expected_lunch_end_time) || undefined,
     expected_end_time: text(values.expected_end_time) || undefined,
     pin: pin || undefined,
+    present_fields: Object.keys(values).filter((key) => values[key] !== undefined && text(values[key]) !== ""),
     action: "create",
     errors,
     warnings
@@ -253,8 +270,11 @@ function mapRow(rowNumber: number, headers: string[], values: unknown[]) {
 async function parseWorkbook(buffer: Buffer) {
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(buffer as any);
+  if (workbook.worksheets.length > 20) throw new Error("A planilha possui abas demais. O limite operacional é 20.");
   const sheet = workbook.worksheets[0];
   if (!sheet) throw new Error("A planilha não possui abas.");
+  if (sheet.actualRowCount > 1001) throw new Error("A planilha excede o limite de 1.000 funcionários por lote.");
+  if (sheet.actualColumnCount > 100) throw new Error("A planilha possui colunas demais. Use o modelo oficial.");
   const headerRow = sheet.getRow(1);
   const headers = headerRow.values as unknown[];
   const headerList = headers.slice(1).map(text);
@@ -269,14 +289,45 @@ async function parseWorkbook(buffer: Buffer) {
 }
 
 function parseCsv(content: string) {
-  const lines = content.split(/\r?\n/).filter((line) => line.trim());
-  if (!lines.length) throw new Error("CSV vazio.");
-  const separator = lines[0].includes(";") ? ";" : ",";
-  const headers = lines[0].split(separator).map((item) => item.trim().replace(/^"|"$/g, ""));
-  return lines.slice(1).map((line, index) => {
-    const values = line.split(separator).map((item) => item.trim().replace(/^"|"$/g, ""));
-    return mapRow(index + 2, headers, values);
-  });
+  const source = content.replace(/^\uFEFF/, "");
+  const firstLine = source.split(/\r?\n/, 1)[0] || "";
+  const separator = firstLine.split(";").length >= firstLine.split(",").length ? ";" : ",";
+  const records: string[][] = [];
+  let record: string[] = [];
+  let field = "";
+  let quoted = false;
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index];
+    const next = source[index + 1];
+    if (char === "\"") {
+      if (quoted && next === "\"") {
+        field += "\"";
+        index += 1;
+      } else {
+        quoted = !quoted;
+      }
+      continue;
+    }
+    if (char === separator && !quoted) {
+      record.push(field.trim());
+      field = "";
+      continue;
+    }
+    if ((char === "\n" || char === "\r") && !quoted) {
+      if (char === "\r" && next === "\n") index += 1;
+      record.push(field.trim());
+      field = "";
+      if (record.some((value) => value.trim())) records.push(record);
+      record = [];
+      continue;
+    }
+    field += char;
+  }
+  record.push(field.trim());
+  if (record.some((value) => value.trim())) records.push(record);
+  if (!records.length) throw new Error("CSV vazio.");
+  const headers = records[0];
+  return records.slice(1).map((values, index) => mapRow(index + 2, headers, values));
 }
 
 function parsePdfAssistido(buffer: Buffer) {
@@ -315,7 +366,7 @@ export async function createEmployeeImportTemplateBuffer() {
 
   const sheet = workbook.addWorksheet("Funcionários");
   sheet.addRow(importTemplateHeaders);
-  sheet.addRow(["001", "Maria Silva", "000.000.000-00", "(99) 99999-9999", "Caixa", "Caixa", "Brilho do Sol Matriz", "mensalista", 1500, "", "automatic", "maria@pix", "Banco", "0001", "12345-6", "2026-01-01", "1,2,3,4,5,6", 5, "08:00", "12:00", "14:00", "17:00", "", "ativo"]);
+  sheet.addRow(["001", "Pessoa Exemplo", "00000000000", "99999999999", "Caixa", "Caixa", "Brilho do Sol Matriz", "mensalista", 1500, "", "automatic", "pix-exemplo", "Banco", "0001", "12345-6", "2026-01-01", "1,2,3,4,5,6", 5, "08:00", "12:00", "14:00", "17:00", "", "ativo"]);
   sheet.getRow(1).height = 28;
   sheet.getRow(1).eachCell((cell) => {
     cell.font = { bold: true, color: { argb: "FFFFFFFF" } };

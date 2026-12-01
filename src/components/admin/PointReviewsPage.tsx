@@ -22,7 +22,7 @@ export function PointReviewsPage() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    adminFetch<any>("/api/admin/employees?status=active").then((data) => setEmployees(data.employees || [])).catch(() => undefined);
+    adminFetch<any>("/api/admin/options/employees").then((data) => setEmployees(data.employees || [])).catch(() => undefined);
     adminFetch<any>("/api/admin/branches?status=active").then((data) => setBranches(data.branches || [])).catch(() => undefined);
   }, []);
 

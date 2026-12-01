@@ -8,16 +8,18 @@ export const metadata: Metadata = {
   description: "Controle de ponto, RH e folha de pagamento do Brilho do Sol Supermercado.",
   manifest: "/manifest.webmanifest",
   icons: {
-    icon: "/logo-brilho-do-sol.jpeg",
-    apple: "/logo-brilho-do-sol.jpeg"
+    icon: [
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icon-512.png", sizes: "512x512", type: "image/png" }
+    ],
+    apple: "/icon-192.png"
   }
 };
 
 export const viewport: Viewport = {
   themeColor: "#078d3a",
   width: "device-width",
-  initialScale: 1,
-  maximumScale: 1
+  initialScale: 1
 };
 
 export default function RootLayout({

@@ -66,7 +66,7 @@ export function HistoryPage() {
   return (
     <PublicShell eyebrow="Histórico" title="Meu histórico" subtitle="Consulte seus pontos, atrasos e justificativas sem entrar na área administrativa.">
       <div className="grid gap-4">
-        <EmployeeSearch selected={employee} onSelect={(value) => { setEmployee(value); setData(null); }} />
+        <EmployeeSearch selected={employee} onSelect={(value) => { setEmployee(value); setData(null); setPin(""); setError(""); }} />
         <PinInput value={pin} onChange={setPin} disabled={loading} />
         <Button size="lg" className="w-full rounded-2xl" disabled={loading || !employee || pin.length !== 4} onClick={loadHistory}>
           <History className="h-5 w-5" />

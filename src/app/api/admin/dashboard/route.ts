@@ -14,6 +14,11 @@ export async function GET(request: NextRequest) {
     const today = dateKeyInTimezone();
     const periodStart = request.nextUrl.searchParams.get("startDate") || today.slice(0, 8) + "01";
     const periodEnd = request.nextUrl.searchParams.get("endDate") || today;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(periodStart) || !/^\d{4}-\d{2}-\d{2}$/.test(periodEnd) || periodEnd < periodStart) {
+      return fail("Período inválido para o dashboard.", 400);
+    }
+    const periodDays = Math.floor((Date.parse(`${periodEnd}T12:00:00Z`) - Date.parse(`${periodStart}T12:00:00Z`)) / 86400000) + 1;
+    if (periodDays > 93) return fail("O dashboard aceita períodos de até 93 dias para manter o desempenho.", 400);
 
     const employeesQuery = scopeByBranch(auth.supabase
         .from("employees")
@@ -35,7 +40,8 @@ export async function GET(request: NextRequest) {
     const payrollItemsQuery = scopeByBranch(auth.supabase
         .from("payroll_items")
         .select("employee_name, branch_id, final_amount, overtime_minutes, payroll_periods!inner(start_date,end_date,status)")
-        .gte("payroll_periods.start_date", periodStart), auth.context, "branch_id");
+        .gte("payroll_periods.end_date", periodStart)
+        .lte("payroll_periods.start_date", periodEnd), auth.context, "branch_id");
 
     const [
       employeesRes,
@@ -81,40 +87,59 @@ export async function GET(request: NextRequest) {
       endDate: periodEnd
     });
 
+    const schedulesByEmployee = new Map<string, any[]>();
+    for (const schedule of schedules) {
+      const current = schedulesByEmployee.get(schedule.employee_id) || [];
+      current.push(schedule);
+      schedulesByEmployee.set(schedule.employee_id, current);
+    }
     const startedToday = new Set(todayEntries.filter((entry: any) => entry.action === "start_shift" && entry.status !== "blocked").map((entry: any) => entry.employee_id));
     const expectedToday = employees.filter((employee: any) =>
-      resolveExpectedJourney({ employee, dateKey: today, schedules, holidays: scheduleHolidays as any }).expected
+      resolveExpectedJourney({ employee, dateKey: today, schedules: schedulesByEmployee.get(employee.id) || [], holidays: scheduleHolidays as any }).expected
     );
     const absentToday = expectedToday.filter((employee: any) => !startedToday.has(employee.id)).length;
 
+    const employeeCountByBranch = new Map<string, number>();
+    for (const employee of employees) employeeCountByBranch.set(employee.branch_id, (employeeCountByBranch.get(employee.branch_id) || 0) + 1);
     const totalByBranch = branches.map((branch: any) => ({
       branch: branch.name,
-      total: employees.filter((employee: any) => employee.branch_id === branch.id).length
+      total: employeeCountByBranch.get(branch.id) || 0
     }));
 
     const financialAllowed = canViewFinancialData(auth.context);
     const estimatedPayroll = financialAllowed ? employees.reduce((sum: number, employee: any) => sum + Number(employee.monthly_salary || 0), 0) : 0;
 
+    const lateCountByBranch = new Map<string, number>();
+    for (const entry of todayEntries) {
+      if (Number(entry.late_minutes) > 0) lateCountByBranch.set(entry.branch_id, (lateCountByBranch.get(entry.branch_id) || 0) + 1);
+    }
     const lateByBranch = branches.map((branch: any) => ({
       label: branch.name,
-      value: todayEntries.filter((entry: any) => entry.branch_id === branch.id && entry.late_minutes > 0).length
+      value: lateCountByBranch.get(branch.id) || 0
     }));
 
     const periodEntries = overtimeEntriesRes.data || [];
+    const startedEmployeeDates = new Set(
+      periodEntries
+        .filter((entry: any) => entry.action === "start_shift" && entry.status !== "blocked")
+        .map((entry: any) => `${entry.employee_id}:${entry.entry_date}`)
+    );
     const days = eachDateInclusive(periodStart, periodEnd);
     const absencesByMonth = days.reduce((sum, date) => {
       return (
         sum +
         employees.filter((employee: any) => {
-          const expected = resolveExpectedJourney({ employee, dateKey: date, schedules, holidays: scheduleHolidays as any }).expected;
-          const started = periodEntries.some(
-            (entry: any) => entry.employee_id === employee.id && entry.entry_date === date && entry.action === "start_shift"
-          );
+          const expected = resolveExpectedJourney({ employee, dateKey: date, schedules: schedulesByEmployee.get(employee.id) || [], holidays: scheduleHolidays as any }).expected;
+          const started = startedEmployeeDates.has(`${employee.id}:${date}`);
           return expected && !started;
         }).length
       );
     }, 0);
 
+    const payrollByBranch = new Map<string, number>();
+    for (const item of payrollItemsRes.data || []) {
+      payrollByBranch.set(item.branch_id, (payrollByBranch.get(item.branch_id) || 0) + Number(item.final_amount || 0));
+    }
     return ok({
       cards: {
         activeEmployees: employees.length,
@@ -139,9 +164,7 @@ export async function GET(request: NextRequest) {
         absencesByMonth: [{ label: "Período", value: absencesByMonth }],
         payrollByBranch: financialAllowed ? branches.map((branch: any) => ({
           label: branch.name,
-          value: (payrollItemsRes.data || [])
-            .filter((item: any) => item.branch_id === branch.id)
-            .reduce((sum: number, item: any) => sum + Number(item.final_amount || 0), 0)
+          value: payrollByBranch.get(branch.id) || 0
         })) : [],
         settings,
         overtimeByEmployee: (payrollItemsRes.data || []).slice(0, 8).map((item: any) => ({

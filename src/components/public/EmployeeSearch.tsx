@@ -69,7 +69,15 @@ export function EmployeeSearch({
       <Field label="Buscar funcionário" hint="Digite matrícula ou pelo menos 2 letras do nome. A matrícula é a forma mais rápida.">
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-3 h-5 w-5 text-slate-400" />
-          <Input value={query} onChange={(event) => setQuery(event.target.value)} className="h-14 rounded-2xl pl-10 pr-12 text-base font-bold" placeholder="Matrícula ou nome" inputMode="search" autoComplete="off" />
+          <Input
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              // Digitar outro nome troca de funcionário: o cartão anterior não pode
+              // continuar selecionado escondendo os resultados da nova busca.
+              if (selected) onSelect(null);
+            }}
+            className="h-14 rounded-2xl pl-10 pr-12 text-base font-bold" placeholder="Matrícula ou nome" inputMode="search" autoComplete="off" />
           {query || selected ? (
             <button type="button" onClick={clear} className="absolute right-2 top-2 grid h-10 w-10 place-items-center rounded-full bg-slate-100 text-slate-500" aria-label="Limpar busca">
               <X className="h-4 w-4" />
@@ -78,9 +86,10 @@ export function EmployeeSearch({
         </div>
       </Field>
       {selected ? (
-        <button type="button" onClick={() => onSelect(null)} className="rounded-2xl border-2 border-brand-500 bg-brand-50 p-4 text-left shadow-[0_14px_34px_rgba(7,141,58,0.08)]">
+        <button type="button" onClick={clear} className="rounded-2xl border-2 border-brand-500 bg-brand-50 p-4 text-left shadow-[0_14px_34px_rgba(7,141,58,0.08)]">
           <strong className="block text-lg leading-tight text-brand-900">{selected.display_name || selected.full_name}</strong>
           <span className="text-sm font-semibold text-slate-600">{selected.registration_code_masked ? `${selected.registration_code_masked} • ` : ""}{selected.role} • {selected.branch_name}</span>
+          <span className="mt-1 block text-xs font-bold text-brand-700">Não é você? Toque aqui para trocar.</span>
         </button>
       ) : (
         <div className="grid max-h-72 gap-2 overflow-auto pr-1">

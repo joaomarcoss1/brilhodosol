@@ -23,7 +23,7 @@ export async function GET(request: NextRequest) {
       canViewFinancialData: auth.context.canViewFinancialData,
       is_master: master,
       can_view_financial: canFinancial,
-      can_edit_financial: canFinancial,
+      can_edit_financial: canManagePayroll(auth.context),
       can_export_financial: canFinancial,
       can_manage_payroll: canManagePayroll(auth.context),
       can_reopen_payroll: master,

@@ -20,6 +20,7 @@ const emptyForm = {
   google_maps_url: "",
   map_place_id: "",
   geofence_enabled: true,
+  confirm_geolocation: false,
   active: true
 };
 
@@ -66,7 +67,19 @@ export function BranchesPage() {
 
   function startEdit(branch: any) {
     setEditing(branch);
-    setForm({ ...emptyForm, ...branch });
+    setForm({
+      ...emptyForm,
+      name: branch.name || "",
+      type: branch.type || "filial",
+      address: branch.address || "",
+      latitude: branch.latitude ?? "",
+      longitude: branch.longitude ?? "",
+      allowed_radius_meters: branch.allowed_radius_meters || 900,
+      google_maps_url: branch.google_maps_url || "",
+      map_place_id: branch.map_place_id || "",
+      geofence_enabled: branch.geofence_enabled !== false,
+      active: branch.active !== false
+    });
     setShowForm(true);
     setMessage("");
     setError("");
@@ -78,8 +91,8 @@ export function BranchesPage() {
       setError("");
       const payload = {
         ...form,
-        latitude: Number(form.latitude),
-        longitude: Number(form.longitude),
+        latitude: form.latitude === "" ? null : Number(form.latitude),
+        longitude: form.longitude === "" ? null : Number(form.longitude),
         allowed_radius_meters: Number(form.allowed_radius_meters || 900),
         id: editing?.id
       };
@@ -87,7 +100,9 @@ export function BranchesPage() {
         method: editing ? "PUT" : "POST",
         body: JSON.stringify(payload)
       });
-      setMessage(editing ? "Filial atualizada com geolocalização." : "Filial cadastrada com geolocalização.");
+      setMessage(form.confirm_geolocation
+        ? "Unidade salva com GPS confirmado."
+        : "Unidade salva. Se as coordenadas mudaram, o GPS ficou pendente até a confirmação operacional.");
       setShowForm(false);
       setEditing(null);
       await load();
@@ -198,6 +213,10 @@ export function BranchesPage() {
               <label className="flex min-h-11 min-w-0 items-center gap-3 rounded-2xl border border-slate-200 bg-white px-3 text-sm font-bold leading-tight">
                 <input type="checkbox" checked={Boolean(form.geofence_enabled)} onChange={(event) => setForm({ ...form, geofence_enabled: event.target.checked })} />
                 Geofence ativa para validar ponto
+              </label>
+              <label className="flex min-h-11 min-w-0 items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-3 py-3 text-sm font-bold leading-tight text-amber-950">
+                <input className="mt-0.5" type="checkbox" checked={Boolean(form.confirm_geolocation)} onChange={(event) => setForm({ ...form, confirm_geolocation: event.target.checked })} />
+                Confirmo que conferi o marcador, o endereço e o raio no local da unidade
               </label>
               <label className="flex min-h-11 min-w-0 items-center gap-3 rounded-2xl border border-slate-200 bg-white px-3 text-sm font-bold leading-tight">
                 <input type="checkbox" checked={Boolean(form.active)} onChange={(event) => setForm({ ...form, active: event.target.checked })} />

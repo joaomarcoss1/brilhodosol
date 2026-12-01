@@ -3,11 +3,14 @@ import { requireAdmin } from "@/lib/server/auth";
 import { writeAuditLog } from "@/lib/server/audit";
 import { fail, ok, readJson } from "@/lib/server/http";
 import { canAccessBranch, scopeByBranch } from "@/lib/server/branch-permissions";
+import { requirePermission } from "@/lib/server/permissions";
 
 
 export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
+  const permissionError = await requirePermission({ ...auth, permission: "time_entries.view" });
+  if (permissionError) return permissionError;
   const status = request.nextUrl.searchParams.get("status");
   const branchId = request.nextUrl.searchParams.get("branchId");
   let query = scopeByBranch(auth.supabase
@@ -37,6 +40,8 @@ export async function GET(request: NextRequest) {
 export async function PATCH(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
+  const permissionError = await requirePermission({ ...auth, permission: "justifications.review" });
+  if (permissionError) return permissionError;
   const body = await readJson<any>(request);
   if (!body.id || !["approved", "rejected", "pending"].includes(body.status)) {
     return fail("Informe justificativa e status válido.", 400);

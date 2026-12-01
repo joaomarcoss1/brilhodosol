@@ -3,6 +3,7 @@ import { calculateDistanceMeters } from "@/lib/calculations";
 import { getSupabaseAdmin } from "@/lib/server/db";
 import { fail, ok, readJson } from "@/lib/server/http";
 import { getSystemSettings } from "@/lib/server/settings";
+import { getClientIp, recordPinAttempt } from "@/lib/server/pin";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -40,10 +41,27 @@ export async function POST(request: NextRequest) {
     }
 
     const supabase = getSupabaseAdmin();
+    const ip = getClientIp(request.headers);
+    const since = new Date(Date.now() - 60_000).toISOString();
+    const { count } = await supabase
+      .from("pin_attempt_logs")
+      .select("id", { count: "exact", head: true })
+      .eq("ip_address", ip)
+      .eq("reason", "public_gps_diagnostic")
+      .gte("created_at", since);
+    if (Number(count || 0) >= 20) return fail("Muitos diagnósticos em sequência. Aguarde um minuto.", 429);
+    await recordPinAttempt({
+      supabase,
+      attemptedName: body.branchId,
+      headers: request.headers,
+      deviceInfo: request.headers.get("user-agent"),
+      success: true,
+      reason: "public_gps_diagnostic"
+    });
     const settings = await getSystemSettings(supabase);
     const { data: branch, error } = await supabase
       .from("branches")
-      .select("id,name,address,latitude,longitude,allowed_radius_meters,geofence_enabled,active,geolocation_status,gps_ready,geolocation_confirmed_at")
+      .select("id,name,latitude,longitude,allowed_radius_meters,geofence_enabled,active,geolocation_status,gps_ready,geolocation_confirmed_at")
       .eq("id", body.branchId)
       .maybeSingle();
 
@@ -64,20 +82,11 @@ export async function POST(request: NextRequest) {
     const canClockIn = Boolean(branch.active && geofenceEnabled && hasBranchCoords && gpsReady && insideRadius && gpsAccuracyOk);
     const reason = gpsReason({ branchActive: Boolean(branch.active), geofenceEnabled, hasBranchCoords, gpsReady, insideRadius, gpsAccuracyOk });
 
-    const gpsTestUpdate: Record<string, string> = { last_gps_test_at: new Date().toISOString() };
-    if (insideRadius) gpsTestUpdate.last_inside_radius_test_at = gpsTestUpdate.last_gps_test_at;
-    if (!insideRadius && hasBranchCoords) gpsTestUpdate.last_outside_radius_test_at = gpsTestUpdate.last_gps_test_at;
-    await supabase.from("branches").update(gpsTestUpdate).eq("id", body.branchId);
-
     return ok({
       employee_id: body.employeeId || null,
       branch_id: branch.id,
       branch_name: branch.name,
-      branch_latitude: hasBranchCoords ? Number(branch.latitude) : null,
-      branch_longitude: hasBranchCoords ? Number(branch.longitude) : null,
       allowed_radius_meters: radiusMeters,
-      current_latitude: Number(body.latitude),
-      current_longitude: Number(body.longitude),
       gps_accuracy: gpsAccuracyMeters,
       max_gps_accuracy_meters: maxAccuracyMeters,
       calculated_distance_meters: distanceMeters,
@@ -92,15 +101,7 @@ export async function POST(request: NextRequest) {
       branch: {
         id: branch.id,
         name: branch.name,
-        address: branch.address,
-        latitude: hasBranchCoords ? Number(branch.latitude) : null,
-        longitude: hasBranchCoords ? Number(branch.longitude) : null,
         radiusMeters,
-      },
-      current: {
-        latitude: Number(body.latitude),
-        longitude: Number(body.longitude),
-        gpsAccuracyMeters,
       },
       distanceMeters,
       radiusMeters,

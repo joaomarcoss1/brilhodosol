@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Card, SectionTitle } from "@/components/ui/card";
 import { Field, Input, Select } from "@/components/ui/field";
 import { adminFetch, downloadAdminFile } from "@/lib/client/admin-api";
+import { dateKeyInTimezone } from "@/lib/calculations";
 
 const initialFilters = {
   type: "points",
@@ -30,7 +31,7 @@ const reportLabels: Record<string, string> = {
   early_leave: "Relatório de Saídas Antecipadas",
   lunch: "Relatório de Almoço",
   overtime: "Relatório de Horas Extras",
-  payroll: "Financeiro/Folha",
+  payroll: "Prévia de folha gerencial",
   employee: "Relatório Individual",
   branch: "Relatório por Filial",
   inconsistencies: "Inconsistências",
@@ -51,7 +52,7 @@ export function ReportsPage() {
 
   useEffect(() => {
     adminFetch<any>("/api/admin/branches?status=active").then((data) => setBranches(data.branches || [])).catch(() => undefined);
-    adminFetch<any>("/api/admin/employees?status=active").then((data) => setEmployees(data.employees || [])).catch(() => undefined);
+    adminFetch<any>("/api/admin/options/employees").then((data) => setEmployees(data.employees || [])).catch(() => undefined);
   }, []);
 
   const filteredEmployees = employees.filter((employee) => !filters.branchId || employee.branch_id === filters.branchId);
@@ -83,7 +84,7 @@ export function ReportsPage() {
       setError("");
       setMessage("");
       const extension = format === "pdf" ? "pdf" : "xlsx";
-      await downloadAdminFile(query(format), `${filters.type}-${new Date().toISOString().slice(0, 10)}.${extension}`);
+      await downloadAdminFile(query(format), `${filters.type}-${dateKeyInTimezone()}.${extension}`);
       setMessage(format === "pdf" ? "PDF corporativo gerado com sucesso." : "Excel profissional gerado com sucesso.");
     } catch (err) {
       setError(err instanceof Error ? err.message : `Erro ao gerar ${format.toUpperCase()}.`);
@@ -134,7 +135,7 @@ export function ReportsPage() {
               <option value="early_leave">Saídas antecipadas</option>
               <option value="lunch">Almoço</option>
               <option value="overtime">Horas extras</option>
-              <option value="payroll">Financeiro/Folha</option>
+              <option value="payroll">Prévia de folha gerencial</option>
               <option value="employee">Individual</option>
               <option value="branch">Por filial</option>
               <option value="inconsistencies">Inconsistências</option>

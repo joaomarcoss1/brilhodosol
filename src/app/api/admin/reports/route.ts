@@ -1,8 +1,9 @@
 import { NextRequest } from "next/server";
+import crypto from "node:crypto";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-import { analyzeInconsistencies } from "@/lib/calculations";
+import { analyzeInconsistencies, dateKeyInTimezone } from "@/lib/calculations";
 import { formatDateTime, formatMoney, minutesToHourText } from "@/lib/format";
 import { buildAbsenceReport } from "@/lib/services/absence-engine";
 import { fetchScheduleContext } from "@/lib/services/schedule-engine";
@@ -31,6 +32,28 @@ function compactMoney(value: unknown) {
 
 function moneySum(data: any[], key: string) {
   return data.reduce((sum, item) => sum + Number(item[key] || 0), 0);
+}
+
+async function recordPayrollExport(params: {
+  auth: any;
+  payrollId: string | null;
+  format: "pdf" | "xlsx";
+  buffer: Buffer;
+  rows: number;
+  filters: URLSearchParams;
+}) {
+  if (!params.payrollId) return;
+  const fileHash = crypto.createHash("sha256").update(params.buffer).digest("hex");
+  const { error } = await params.auth.supabase.from("payroll_exports").insert({
+    payroll_period_id: params.payrollId,
+    export_type: "payroll",
+    format: params.format,
+    status: "generated",
+    file_hash: fileHash,
+    snapshot: { rows: params.rows, filters: Object.fromEntries(params.filters.entries()), calculation_version: "v2.4.0" },
+    generated_by: params.auth.context.id
+  });
+  if (error) throw new Error(`Não foi possível registrar a assinatura da exportação: ${error.message}`);
 }
 
 function buildTable(type: string, data: any[], footer: string, meta: string[] = [], format: string = "json"): ExportTable {
@@ -356,9 +379,10 @@ function buildTable(type: string, data: any[], footer: string, meta: string[] = 
       meta,
       summary: [
         { label: "Funcionários", value: data.length },
+        { label: "Bruto", value: formatMoney(moneySum(data, "gross_earnings")) },
         { label: "Líquido", value: formatMoney(moneySum(data, "final_amount")) },
-        { label: "Descontos", value: formatMoney(moneySum(data, "absence_discount_amount")) },
-        { label: "Acréscimos", value: formatMoney(data.reduce((sum, item) => sum + Number(item.overtime_amount || 0) + Number(item.extra_day_amount || 0), 0)) }
+        { label: "Descontos", value: formatMoney(moneySum(data, "total_discounts")) },
+        { label: "FGTS empregador", value: formatMoney(moneySum(data, "fgts_amount")) }
       ],
       headers: [
         "Funcionário",
@@ -367,7 +391,7 @@ function buildTable(type: string, data: any[], footer: string, meta: string[] = 
         "Trab.",
         "Faltas",
         "Atraso/HE",
-        "Descontos",
+        "INSS/IRRF",
         "Líquido"
       ],
       rows: data.map((item) => [
@@ -377,7 +401,7 @@ function buildTable(type: string, data: any[], footer: string, meta: string[] = 
         item.worked_days,
         item.discounted_absences,
         `${minutesToHourText(item.total_late_minutes)} / ${minutesToHourText(item.approved_overtime_minutes || item.overtime_minutes)}`,
-        compactMoney(item.absence_discount_amount),
+        `${compactMoney(item.inss_amount)} / ${compactMoney(item.irrf_amount)}`,
         compactMoney(item.final_amount)
       ]),
       footer
@@ -390,9 +414,10 @@ function buildTable(type: string, data: any[], footer: string, meta: string[] = 
     meta,
     summary: [
       { label: "Funcionários", value: data.length },
+      { label: "Bruto", value: formatMoney(moneySum(data, "gross_earnings")) },
       { label: "Total final", value: formatMoney(moneySum(data, "final_amount")) },
-      { label: "Descontos", value: formatMoney(moneySum(data, "absence_discount_amount")) },
-      { label: "Acréscimos", value: formatMoney(data.reduce((sum, item) => sum + Number(item.overtime_amount || 0) + Number(item.extra_day_amount || 0), 0)) }
+      { label: "Descontos", value: formatMoney(moneySum(data, "total_discounts")) },
+      { label: "FGTS", value: formatMoney(moneySum(data, "fgts_amount")) }
     ],
     headers: [
       "Funcionário",
@@ -411,7 +436,12 @@ function buildTable(type: string, data: any[], footer: string, meta: string[] = 
       "HE aprovada",
       "Descontos",
       "Acréscimos",
+      "Bruto",
+      "INSS",
+      "IRRF",
+      "FGTS",
       "Valor final",
+      "Versão cálculo",
       "Pix",
       "Banco",
       "Agência",
@@ -435,7 +465,12 @@ function buildTable(type: string, data: any[], footer: string, meta: string[] = 
       minutesToHourText(item.approved_overtime_minutes || item.overtime_minutes),
       formatMoney(item.absence_discount_amount),
       formatMoney(Number(item.overtime_amount || 0) + Number(item.extra_day_amount || 0)),
+      formatMoney(item.gross_earnings),
+      formatMoney(item.inss_amount),
+      formatMoney(item.irrf_amount),
+      formatMoney(item.fgts_amount),
       formatMoney(item.final_amount),
+      asText(item.calculation_version),
       asText(item.pix_key),
       asText(item.bank_name),
       asText(item.bank_agency),
@@ -449,7 +484,7 @@ function buildTable(type: string, data: any[], footer: string, meta: string[] = 
 
 async function loadAbsenceRows(auth: Awaited<ReturnType<typeof requireAdmin>> & any, params: URLSearchParams) {
   const startDate = params.get("startDate") || new Date().toISOString().slice(0, 8) + "01";
-  const endDate = params.get("endDate") || new Date().toISOString().slice(0, 10);
+  const endDate = params.get("endDate") || dateKeyInTimezone();
   let employeesQuery = scopeByBranch(auth.supabase.from("employees").select("*, branches:branches!employees_branch_id_fkey(name)").eq("active", true).order("full_name"), auth.context, "branch_id");
   if (params.get("branchId")) employeesQuery = employeesQuery.eq("branch_id", params.get("branchId"));
   if (params.get("employeeId")) employeesQuery = employeesQuery.eq("id", params.get("employeeId"));
@@ -489,7 +524,7 @@ async function loadAbsenceRows(auth: Awaited<ReturnType<typeof requireAdmin>> & 
 
 async function loadEmployeeReportRows(auth: Awaited<ReturnType<typeof requireAdmin>> & any, params: URLSearchParams) {
   const startDate = params.get("startDate") || new Date().toISOString().slice(0, 8) + "01";
-  const endDate = params.get("endDate") || new Date().toISOString().slice(0, 10);
+  const endDate = params.get("endDate") || dateKeyInTimezone();
   const [employeesRes, entriesRes, justificationsRes, overtimeRes, payrollRes] = await Promise.all([
     scopeByBranch(auth.supabase.from("employees").select("id, full_name, role, employment_type, branch_id, branches:branches!employees_branch_id_fkey(name)").eq("active", true), auth.context, "branch_id"),
     scopeByBranch(auth.supabase.from("time_entries").select("*").gte("entry_date", startDate).lte("entry_date", endDate), auth.context, "branch_id"),
@@ -556,7 +591,7 @@ async function loadEmployeeReportRows(auth: Awaited<ReturnType<typeof requireAdm
 
 async function loadBranchReportRows(auth: Awaited<ReturnType<typeof requireAdmin>> & any, params: URLSearchParams) {
   const startDate = params.get("startDate") || new Date().toISOString().slice(0, 8) + "01";
-  const endDate = params.get("endDate") || new Date().toISOString().slice(0, 10);
+  const endDate = params.get("endDate") || dateKeyInTimezone();
   const [branchesRes, employeesRes, entriesRes, justificationsRes, overtimeRes, payrollRes] = await Promise.all([
     scopeByBranch(auth.supabase.from("branches").select("*").eq("active", true).order("name"), auth.context, "id"),
     scopeByBranch(auth.supabase.from("employees").select("id, full_name, role, branch_id, active").eq("active", true), auth.context, "branch_id"),
@@ -615,7 +650,7 @@ async function loadBranchReportRows(auth: Awaited<ReturnType<typeof requireAdmin
 
 async function loadLunchReportRows(auth: Awaited<ReturnType<typeof requireAdmin>> & any, params: URLSearchParams) {
   const startDate = params.get("startDate") || new Date().toISOString().slice(0, 8) + "01";
-  const endDate = params.get("endDate") || new Date().toISOString().slice(0, 10);
+  const endDate = params.get("endDate") || dateKeyInTimezone();
   let query = scopeByBranch(auth.supabase
     .from("time_entries")
     .select("*, employees(full_name, expected_lunch_start_time, expected_lunch_end_time, expected_lunch_minutes), branches:branches!time_entries_branch_id_fkey(name)")
@@ -758,13 +793,19 @@ export async function GET(request: NextRequest) {
         absence_discount_amount: 0,
         overtime_amount: 0,
         extra_day_amount: 0,
+        gross_earnings: 0,
+        total_discounts: 0,
+        inss_amount: 0,
+        irrf_amount: 0,
+        fgts_amount: 0,
+        employer_cost: 0,
         final_amount: 0,
         payroll_total: 0
       }));
     }
 
     const table = buildTable(type, data, settings.report_footer, meta, format);
-    if (type === "payroll" && data.some((item: any) => item.payroll_periods?.status === "incomplete_preview" || item.period_status_snapshot === "incomplete_preview")) {
+    if (type === "payroll" && data.some((item: any) => ["incomplete_preview", "attendance_pending"].includes(item.payroll_periods?.status) || ["incomplete_preview", "attendance_pending"].includes(item.period_status_snapshot))) {
       table.meta = [
         "PRÉVIA INCOMPLETA — NÃO USAR PARA PAGAMENTO SEM CONFERÊNCIA",
         ...(table.meta || [])
@@ -783,12 +824,16 @@ export async function GET(request: NextRequest) {
     if (format === "pdf") {
       await writeAuditLog({ supabase: auth.supabase, context: auth.context, action: "export_pdf", entity: "reports", newData: { type, filters: Object.fromEntries(params.entries()), rows: data.length, financial: financialAllowed, ip: request.headers.get("x-forwarded-for") || request.headers.get("x-real-ip"), userAgent: request.headers.get("user-agent") } });
       const { createPdfBuffer, fileResponse } = await import("@/lib/server/exporters");
-      return fileResponse(await createPdfBuffer(table), `${type}.pdf`, "application/pdf");
+      const buffer = await createPdfBuffer(table);
+      if (type === "payroll") await recordPayrollExport({ auth, payrollId: params.get("payrollId"), format: "pdf", buffer, rows: data.length, filters: params });
+      return fileResponse(buffer, `${type}.pdf`, "application/pdf");
     }
     if (format === "xlsx") {
       await writeAuditLog({ supabase: auth.supabase, context: auth.context, action: "export_xlsx", entity: "reports", newData: { type, filters: Object.fromEntries(params.entries()), rows: data.length, financial: financialAllowed, ip: request.headers.get("x-forwarded-for") || request.headers.get("x-real-ip"), userAgent: request.headers.get("user-agent") } });
       const { createXlsxBuffer, fileResponse } = await import("@/lib/server/exporters");
-      return fileResponse(await createXlsxBuffer(table), `${type}.xlsx`, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      const buffer = await createXlsxBuffer(table);
+      if (type === "payroll") await recordPayrollExport({ auth, payrollId: params.get("payrollId"), format: "xlsx", buffer, rows: data.length, filters: params });
+      return fileResponse(buffer, `${type}.xlsx`, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     }
     return ok({ rows: data, table });
   } catch (error) {

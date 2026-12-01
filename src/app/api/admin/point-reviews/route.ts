@@ -3,12 +3,15 @@ import { requireAdmin } from "@/lib/server/auth";
 import { writeAuditLog } from "@/lib/server/audit";
 import { canAccessBranch, scopeByBranch, assertEmployeeInScope } from "@/lib/server/branch-permissions";
 import { fail, ok, readJson } from "@/lib/server/http";
+import { requirePermission } from "@/lib/server/permissions";
 
 const allowedStatuses = ["approved", "rejected", "adjusted", "cancelled", "pending_review"];
 
 export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
+  const permissionError = await requirePermission({ ...auth, permission: "time_entries.view" });
+  if (permissionError) return permissionError;
   const params = request.nextUrl.searchParams;
   const branchId = params.get("branchId");
   const employeeId = params.get("employeeId");
@@ -38,6 +41,8 @@ export async function GET(request: NextRequest) {
 export async function PATCH(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
+  const permissionError = await requirePermission({ ...auth, permission: "time_entries.review" });
+  if (permissionError) return permissionError;
   const body = await readJson<any>(request);
   if (!body.id || !allowedStatuses.includes(body.status)) {
     return fail("Informe a ocorrência e um status válido.", 400);

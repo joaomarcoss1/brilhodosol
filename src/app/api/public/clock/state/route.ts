@@ -1,10 +1,10 @@
 import { NextRequest } from "next/server";
 import { actionLabels } from "@/lib/constants";
-import { dateKeyInTimezone, getNextActions } from "@/lib/calculations";
+import { getNextActionsForJourney } from "@/lib/calculations";
+import { loadClockContext } from "@/lib/server/clock-context";
 import { getSupabaseAdmin } from "@/lib/server/db";
 import { fail, ok, readJson } from "@/lib/server/http";
 import { assertPin, getGenericPinErrorMessage, getPinBlockMessage, isPinTemporarilyBlocked, recordPinAttempt, verifyPin } from "@/lib/server/pin";
-
 
 export async function POST(request: NextRequest) {
   try {
@@ -16,7 +16,7 @@ export async function POST(request: NextRequest) {
     const supabase = getSupabaseAdmin();
     const { data: employee, error: employeeError } = await supabase
       .from("employees")
-      .select("id, full_name, role, pin_hash, branch_id, branches(id,name)")
+      .select("id, full_name, role, pin_hash, branch_id, work_days, expected_start_time, expected_end_time, expected_daily_minutes, expected_lunch_minutes, expected_lunch_start_time, expected_lunch_end_time, branches(id,name)")
       .eq("id", employeeId)
       .eq("active", true)
       .maybeSingle();
@@ -37,17 +37,32 @@ export async function POST(request: NextRequest) {
     });
     if (!validPin) return fail(getGenericPinErrorMessage(), 401);
 
-    const today = dateKeyInTimezone();
-    const { data: entries, error: entriesError } = await supabase
-      .from("time_entries")
-      .select("*")
-      .eq("employee_id", employeeId)
-      .eq("entry_date", today)
-      .order("entry_timestamp", { ascending: true });
+    const context = await loadClockContext({
+      supabase,
+      employee: employee as any
+    });
+    const scheduledBranchId =
+      context.journey.source === "schedule" &&
+      context.journey.expected &&
+      context.journey.schedule_id
+        ? context.journey.branch_id
+        : employee.branch_id;
+    const homeBranch = employee.branches as any;
+    let clockBranch = homeBranch?.id === scheduledBranchId ? homeBranch : null;
+    if (!clockBranch) {
+      const { data: resolvedBranch, error: branchError } = await supabase
+        .from("branches")
+        .select("id,name,active")
+        .eq("id", scheduledBranchId)
+        .maybeSingle();
+      if (branchError) return fail("Erro ao identificar a filial da escala.", 500, branchError.message);
+      clockBranch = resolvedBranch;
+    }
+    if (!clockBranch?.active && clockBranch?.active !== undefined) {
+      return fail("A filial definida na escala está inativa. Procure o gerente.", 409);
+    }
 
-    if (entriesError) return fail("Erro ao buscar pontos do dia.", 500, entriesError.message);
-
-    const next = getNextActions(entries || []);
+    const next = getNextActionsForJourney(context.entries || [], context.journey);
     return ok({
       employee: {
         id: employee.id,
@@ -56,10 +71,26 @@ export async function POST(request: NextRequest) {
         branch_id: employee.branch_id,
         branch_name: (employee.branches as any)?.name
       },
-      today,
-      entries: entries || [],
+      today: context.today,
+      workPeriodReference: context.workPeriodReference,
+      entries: context.entries || [],
       next,
-      nextLabel: next.recommended ? actionLabels[next.recommended] : "Dia finalizado"
+      nextLabel: next.recommended ? actionLabels[next.recommended] : "Dia finalizado",
+      clockBranch: {
+        id: scheduledBranchId,
+        name: clockBranch?.name || "Filial da escala",
+        source: context.journey.source,
+        scheduleId: context.journey.schedule_id || null,
+        automaticallySelected: scheduledBranchId !== employee.branch_id
+      },
+      journey: {
+        source: context.journey.source,
+        scheduleId: context.journey.schedule_id || null,
+        branchId: context.journey.branch_id,
+        expected: context.journey.expected,
+        expectedStartTime: context.journey.expected_start_time,
+        expectedEndTime: context.journey.expected_end_time
+      }
     });
   } catch (error) {
     return fail(error instanceof Error ? error.message : "Erro inesperado.", 500);

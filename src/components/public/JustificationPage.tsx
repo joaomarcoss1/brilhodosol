@@ -53,7 +53,7 @@ export function JustificationPage() {
   return (
     <PublicShell eyebrow="Justificar" title="Justificar falta" subtitle="Envie uma solicitação com anexo para revisão do RH.">
       <div className="grid gap-4">
-        <EmployeeSearch selected={employee} onSelect={setEmployee} />
+        <EmployeeSearch selected={employee} onSelect={(value) => { setEmployee(value); setPin(""); setError(""); setMessage(""); }} />
         <PinInput value={pin} onChange={setPin} disabled={loading} />
         <Field label="Data da falta">
           <Input type="date" value={absenceDate} onChange={(event) => setAbsenceDate(event.target.value)} className="rounded-2xl" />

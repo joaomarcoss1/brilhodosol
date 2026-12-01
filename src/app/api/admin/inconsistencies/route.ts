@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { analyzeInconsistencies } from "@/lib/calculations";
+import { analyzeInconsistencies, dateKeyInTimezone } from "@/lib/calculations";
 import { requireAdmin } from "@/lib/server/auth";
 import { writeAuditLog } from "@/lib/server/audit";
 import { canAccessBranch, scopeByBranch, assertEmployeeInScope } from "@/lib/server/branch-permissions";
@@ -38,7 +38,7 @@ export async function GET(request: NextRequest) {
     };
   });
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = dateKeyInTimezone();
   const employeesQuery = scopeByBranch(auth.supabase.from("employees").select("id, full_name, role, branch_id, monthly_salary, daily_rate, pin_hash, work_days, branches:branches!employees_branch_id_fkey(name)").eq("active", true), auth.context, "branch_id");
   const overtimeQuery = scopeByBranch(auth.supabase.from("overtime_reviews").select("id, employee_id, branch_id, entry_date, status, employees(full_name), branches:branches!overtime_reviews_branch_id_fkey(name)").eq("status", "pending").limit(200), auth.context, "branch_id");
   const justificationsQuery = scopeByBranch(auth.supabase.from("absence_justifications").select("id, employee_id, branch_id, absence_date, status, employees(full_name), branches:branches!absence_justifications_branch_id_fkey(name)").eq("status", "pending").limit(200), auth.context, "branch_id");

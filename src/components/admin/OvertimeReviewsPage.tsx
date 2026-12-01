@@ -20,7 +20,7 @@ export function OvertimeReviewsPage() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    adminFetch<any>("/api/admin/employees?status=active").then((data) => setEmployees(data.employees || [])).catch(() => undefined);
+    adminFetch<any>("/api/admin/options/employees").then((data) => setEmployees(data.employees || [])).catch(() => undefined);
     adminFetch<any>("/api/admin/branches?status=active").then((data) => setBranches(data.branches || [])).catch(() => undefined);
   }, []);
 
@@ -63,7 +63,9 @@ export function OvertimeReviewsPage() {
           id: item.id,
           status,
           approved_overtime_minutes: edit.approved_overtime_minutes ?? item.calculated_overtime_minutes,
-          overtime_amount: edit.overtime_amount ?? item.overtime_amount,
+          approved_amount: edit.approved_amount ?? item.approved_amount ?? item.calculated_amount ?? item.overtime_amount,
+          amount_override_reason: edit.amount_override_reason ?? item.amount_override_reason ?? "",
+          destination: edit.destination ?? item.destination ?? "pay",
           reviewed_observation: edit.reviewed_observation || item.reviewed_observation || ""
         })
       });
@@ -126,12 +128,27 @@ export function OvertimeReviewsPage() {
                     <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs font-bold text-slate-500">Previsto</p><p>{minutesToHourText(item.expected_minutes)}</p></div>
                     <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs font-bold text-slate-500">Realizado</p><p>{minutesToHourText(item.worked_minutes)}</p></div>
                     <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs font-bold text-slate-500">Extra calc.</p><p>{minutesToHourText(item.calculated_overtime_minutes || item.overtime_minutes)}</p></div>
-                    <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs font-bold text-slate-500">Valor</p><p>{formatMoney(item.overtime_amount)}</p></div>
+                    <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs font-bold text-slate-500">Valor calculado</p><p>{formatMoney(item.calculated_amount ?? item.overtime_amount)}</p></div>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2 text-xs font-bold">
+                    <Badge tone="neutral">{String(item.category || "regular_overtime").replaceAll("_", " ")}</Badge>
+                    <Badge tone="yellow">Multiplicador {Number(item.multiplier || 1.5).toFixed(2)}×</Badge>
+                    {item.rule_version ? <Badge tone="green">Regra v{item.rule_version}</Badge> : <Badge tone="red">Regra padrão/legada</Badge>}
                   </div>
                 </div>
                 <div className="grid gap-3">
                   <Field label="Minutos aprovados"><Input type="number" value={edit.approved_overtime_minutes ?? item.approved_overtime_minutes ?? item.calculated_overtime_minutes} onChange={(event) => setEdits({ ...edits, [item.id]: { ...edit, approved_overtime_minutes: event.target.value } })} /></Field>
-                  <Field label="Valor estimado"><Input type="number" value={edit.overtime_amount ?? item.overtime_amount} onChange={(event) => setEdits({ ...edits, [item.id]: { ...edit, overtime_amount: event.target.value } })} /></Field>
+                  <Field label="Valor aprovado"><Input type="number" step="0.01" value={edit.approved_amount ?? item.approved_amount ?? item.calculated_amount ?? item.overtime_amount} onChange={(event) => setEdits({ ...edits, [item.id]: { ...edit, approved_amount: event.target.value } })} /></Field>
+                  <Field label="Justificativa da alteração de valor">
+                    <Textarea placeholder="Obrigatória quando o valor aprovado for diferente do cálculo." value={edit.amount_override_reason ?? item.amount_override_reason ?? ""} onChange={(event) => setEdits({ ...edits, [item.id]: { ...edit, amount_override_reason: event.target.value } })} />
+                  </Field>
+                  <Field label="Destino da hora extra">
+                    <Select value={edit.destination ?? item.destination ?? "pay"} onChange={(event) => setEdits({ ...edits, [item.id]: { ...edit, destination: event.target.value } })}>
+                      <option value="pay">Pagar na prévia gerencial</option>
+                      <option value="bank">Enviar ao banco de horas</option>
+                      <option value="split">Dividir entre pagamento e banco</option>
+                    </Select>
+                  </Field>
                   <Field label="Observação"><Textarea value={edit.reviewed_observation ?? item.reviewed_observation ?? ""} onChange={(event) => setEdits({ ...edits, [item.id]: { ...edit, reviewed_observation: event.target.value } })} /></Field>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <Button variant="secondary" onClick={() => review(item, "approved")}><Check className="h-4 w-4" />Aprovar</Button>

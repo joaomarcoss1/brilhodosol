@@ -1,4 +1,4 @@
-import { defaultSettings, orderedActions, TIMEZONE } from "@/lib/constants";
+import { defaultSettings, TIMEZONE } from "@/lib/constants";
 import type {
   DailyRateMode,
   Employee,
@@ -66,9 +66,10 @@ export function minutesSinceMidnight(date = new Date(), timeZone = TIMEZONE) {
     timeZone,
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false
+    hourCycle: "h23"
   }).formatToParts(date);
-  const hour = Number(parts.find((part) => part.type === "hour")?.value || "0");
+  // Alguns motores ICU devolvem "24" para meia-noite com hour12:false; % 24 garante 0..23.
+  const hour = Number(parts.find((part) => part.type === "hour")?.value || "0") % 24;
   const minute = Number(parts.find((part) => part.type === "minute")?.value || "0");
   return hour * 60 + minute;
 }
@@ -111,11 +112,38 @@ export function getNextActions(entries: Pick<TimeEntry, "action" | "status" | "e
     .sort((a, b) => new Date(a.entry_timestamp).getTime() - new Date(b.entry_timestamp).getTime());
 
   const last = usable.at(-1)?.action;
+  const completedLunch = usable.some((entry) => entry.action === "end_lunch");
   if (!last) return { recommended: "start_shift" as TimeAction, allowed: ["start_shift"] as TimeAction[] };
-  if (last === "start_shift") return { recommended: "start_lunch" as TimeAction, allowed: ["start_lunch", "end_shift"] as TimeAction[] };
+  if (last === "start_shift") return { recommended: "start_lunch" as TimeAction, allowed: ["start_lunch", "start_break", "end_shift"] as TimeAction[] };
+  if (last === "start_break") return { recommended: "end_break" as TimeAction, allowed: ["end_break"] as TimeAction[] };
+  if (last === "end_break") {
+    return completedLunch
+      ? { recommended: "end_shift" as TimeAction, allowed: ["start_break", "end_shift"] as TimeAction[] }
+      : { recommended: "start_lunch" as TimeAction, allowed: ["start_lunch", "start_break", "end_shift"] as TimeAction[] };
+  }
   if (last === "start_lunch") return { recommended: "end_lunch" as TimeAction, allowed: ["end_lunch"] as TimeAction[] };
-  if (last === "end_lunch") return { recommended: "end_shift" as TimeAction, allowed: ["end_shift"] as TimeAction[] };
+  if (last === "end_lunch") return {
+    recommended: "end_shift" as TimeAction,
+    allowed: ["start_break", "end_shift"] as TimeAction[]
+  };
   return { recommended: null, allowed: [] as TimeAction[] };
+}
+
+/**
+ * Mesma sequência de getNextActions, mas a recomendação respeita a escala:
+ * jornada sem almoço previsto (ex.: 13h às 19h) recomenda encerrar o expediente
+ * em vez de "Início do almoço". As ações permitidas não mudam.
+ */
+export function getNextActionsForJourney(
+  entries: Pick<TimeEntry, "action" | "status" | "entry_timestamp">[],
+  journey?: { expected_lunch_minutes?: number | null } | null
+) {
+  const next = getNextActions(entries);
+  const hasLunch = Number(journey?.expected_lunch_minutes ?? 60) > 0;
+  if (!hasLunch && next.recommended === "start_lunch") {
+    return { ...next, recommended: "end_shift" as TimeAction };
+  }
+  return next;
 }
 
 export function isOutOfOrder(action: TimeAction, entries: Pick<TimeEntry, "action" | "status" | "entry_timestamp">[]) {
@@ -142,11 +170,17 @@ export function calculateWorkedMinutes(entries: Pick<TimeEntry, "action" | "entr
 
   let worked = Math.max(0, Math.round((new Date(end.entry_timestamp).getTime() - new Date(start.entry_timestamp).getTime()) / 60000));
   let lunchStart: Date | null = null;
+  let additionalBreakStart: Date | null = null;
   for (const entry of usable) {
     if (entry.action === "start_lunch") lunchStart = new Date(entry.entry_timestamp);
     if (entry.action === "end_lunch" && lunchStart) {
       worked -= Math.max(0, Math.round((new Date(entry.entry_timestamp).getTime() - lunchStart.getTime()) / 60000));
       lunchStart = null;
+    }
+    if (entry.action === "start_break") additionalBreakStart = new Date(entry.entry_timestamp);
+    if (entry.action === "end_break" && additionalBreakStart) {
+      worked -= Math.max(0, Math.round((new Date(entry.entry_timestamp).getTime() - additionalBreakStart.getTime()) / 60000));
+      additionalBreakStart = null;
     }
   }
   return Math.max(0, worked);
@@ -335,8 +369,8 @@ export function analyzeInconsistencies(entries: TimeEntry[]) {
     const actions = ordered.map((entry) => entry.action);
     const first = ordered[0];
     actions.forEach((action, index) => {
-      const actionIndex = orderedActions.indexOf(action);
-      if (index > 0 && actionIndex < orderedActions.indexOf(actions[index - 1])) {
+      const previousEntries = ordered.slice(0, index);
+      if (!getNextActions(previousEntries).allowed.includes(action)) {
         result.push({
           date: first.entry_date,
           employee_id: first.employee_id,

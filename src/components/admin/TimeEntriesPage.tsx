@@ -22,22 +22,26 @@ export function TimeEntriesPage() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [pagination, setPagination] = useState({ page: 1, pageSize: 50, total: 0, pages: 1 });
 
   useEffect(() => {
-    adminFetch<any>("/api/admin/employees?status=active").then((data) => setEmployees(data.employees || [])).catch(() => undefined);
+    adminFetch<any>("/api/admin/options/employees").then((data) => setEmployees(data.employees || [])).catch(() => undefined);
     adminFetch<any>("/api/admin/branches?status=active").then((data) => setBranches(data.branches || [])).catch(() => undefined);
   }, []);
 
-  async function load() {
+  async function load(targetPage = 1) {
     setLoading(true);
     setError("");
     const params = new URLSearchParams();
     Object.entries(filters).forEach(([key, value]) => {
       if (value) params.set(key, value);
     });
+    params.set("page", String(targetPage));
+    params.set("pageSize", "50");
     try {
       const data = await adminFetch<any>(`/api/admin/time-entries?${params.toString()}`);
       setEntries(data.entries || []);
+      setPagination(data.pagination || { page: targetPage, pageSize: 50, total: 0, pages: 1 });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao carregar pontos.");
     } finally {
@@ -55,9 +59,6 @@ export function TimeEntriesPage() {
     setAdjustment({
       entry_timestamp: entry.entry_timestamp?.slice(0, 16),
       action: entry.action,
-      status: "adjusted",
-      late_minutes: entry.late_minutes,
-      early_leave_minutes: entry.early_leave_minutes,
       justification_text: entry.justification_text || "",
       adjustment_reason: ""
     });
@@ -138,7 +139,7 @@ export function TimeEntriesPage() {
           </Field>
         </div>
         <div className="mt-4">
-          <Button onClick={load} disabled={loading}>
+          <Button onClick={() => load(1)} disabled={loading}>
             Aplicar filtros
           </Button>
         </div>
@@ -160,21 +161,6 @@ export function TimeEntriesPage() {
                   </option>
                 ))}
               </Select>
-            </Field>
-            <Field label="Status">
-              <Select value={adjustment.status || "adjusted"} onChange={(event) => setAdjustment({ ...adjustment, status: event.target.value })}>
-                {Object.entries(statusLabels).map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="Atraso (min)">
-              <Input type="number" value={adjustment.late_minutes || 0} onChange={(event) => setAdjustment({ ...adjustment, late_minutes: event.target.value })} />
-            </Field>
-            <Field label="Saída antecipada (min)">
-              <Input type="number" value={adjustment.early_leave_minutes || 0} onChange={(event) => setAdjustment({ ...adjustment, early_leave_minutes: event.target.value })} />
             </Field>
             <Field label="Motivo do ajuste">
               <Textarea value={adjustment.adjustment_reason || ""} onChange={(event) => setAdjustment({ ...adjustment, adjustment_reason: event.target.value })} />
@@ -231,6 +217,19 @@ export function TimeEntriesPage() {
               ))}
             </tbody>
           </table>
+        </div>
+        <div className="mt-4 flex flex-col gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm font-semibold text-slate-600">
+            {pagination.total} registro(s) • página {pagination.page} de {pagination.pages}
+          </p>
+          <div className="flex gap-2">
+            <Button variant="ghost" disabled={loading || pagination.page <= 1} onClick={() => load(pagination.page - 1)}>
+              Anterior
+            </Button>
+            <Button variant="ghost" disabled={loading || pagination.page >= pagination.pages} onClick={() => load(pagination.page + 1)}>
+              Próxima
+            </Button>
+          </div>
         </div>
       </Card>
     </AdminShell>

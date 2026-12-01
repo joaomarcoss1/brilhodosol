@@ -11,9 +11,9 @@ export async function GET(request: NextRequest) {
   if ("error" in auth) return auth.error;
   try {
     const params = request.nextUrl.searchParams;
-    const q = (params.get("q") || "").trim();
+    const q = (params.get("q") || "").replace(/[,%()]/g, " ").trim();
     let query = scopeByBranch(
-      auth.supabase.from("employees").select("id, full_name, registration_code, branch_id, role, sector, employment_type, payment_day, active, branches:branches!employees_branch_id_fkey(name)").eq("active", true).order("full_name").limit(80),
+      auth.supabase.from("employees").select("id, full_name, registration_code, branch_id, role, sector, employment_type, payment_day, salary_hour_divisor, salary_day_divisor, weekly_hours, monthly_hours, fgts_rate, payroll_rule_set_id, collective_agreement_id, active, branches:branches!employees_branch_id_fkey(name)").eq("active", true).order("full_name").limit(500),
       auth.context,
       "branch_id"
     );
@@ -31,6 +31,13 @@ export async function GET(request: NextRequest) {
         sector: employee.sector,
         employment_type: employee.employment_type,
         payment_day: employee.payment_day,
+        salary_hour_divisor: employee.salary_hour_divisor,
+        salary_day_divisor: employee.salary_day_divisor,
+        weekly_hours: employee.weekly_hours,
+        monthly_hours: employee.monthly_hours,
+        fgts_rate: employee.fgts_rate,
+        payroll_rule_set_id: employee.payroll_rule_set_id,
+        collective_agreement_id: employee.collective_agreement_id,
         active: employee.active
       }))
     });

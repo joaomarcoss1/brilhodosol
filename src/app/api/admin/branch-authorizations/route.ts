@@ -3,10 +3,13 @@ import { requireAdmin } from "@/lib/server/auth";
 import { writeAuditLog } from "@/lib/server/audit";
 import { assertAuthorizationInScope, assertEmployeeInScope, canAccessBranch, scopeByBranch } from "@/lib/server/branch-permissions";
 import { fail, ok, readJson } from "@/lib/server/http";
+import { requirePermission } from "@/lib/server/permissions";
 
 export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
+  const permissionError = await requirePermission({ ...auth, permission: "time_entries.view" });
+  if (permissionError) return permissionError;
   const params = request.nextUrl.searchParams;
   const employeeId = params.get("employeeId");
   const branchId = params.get("branchId");
@@ -30,6 +33,8 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
+  const permissionError = await requirePermission({ ...auth, permission: "branch_authorizations.manage" });
+  if (permissionError) return permissionError;
   const body = await readJson<any>(request);
   const payload = {
     employee_id: body.employee_id,
@@ -53,6 +58,8 @@ export async function POST(request: NextRequest) {
 export async function PUT(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
+  const permissionError = await requirePermission({ ...auth, permission: "branch_authorizations.manage" });
+  if (permissionError) return permissionError;
   const body = await readJson<any>(request);
   if (!body.id) return fail("ID obrigatório.", 400);
   const scopeError = await assertAuthorizationInScope({ supabase: auth.supabase, context: auth.context, authorizationId: body.id });

@@ -2,23 +2,22 @@ import { NextRequest } from "next/server";
 import { getSupabaseAdmin } from "@/lib/server/db";
 import { fail, ok } from "@/lib/server/http";
 import { getClientIp, recordPinAttempt } from "@/lib/server/pin";
+import { matchesEmployeeSearch, normalizeSearchText, shortName } from "@/lib/text";
 
-function firstName(fullName: string) {
-  return String(fullName || "").trim().split(/\s+/)[0] || "Funcionário";
-}
-
+// Mostra apenas o final da matrícula. Todas as matrículas começam com "BS",
+// então exibir o início deixava todos os funcionários com o mesmo "BS••••".
 function maskRegistration(code?: string | null) {
   const raw = String(code || "").trim();
   if (!raw) return null;
-  if (raw.length <= 2) return raw;
-  return `${raw.slice(0, 2)}${"•".repeat(Math.min(4, Math.max(1, raw.length - 2)))}`;
+  if (raw.length <= 3) return raw;
+  return `•••${raw.slice(-3)}`;
 }
 
 export async function GET(request: NextRequest) {
   try {
     const query = (request.nextUrl.searchParams.get("q") || "").trim();
     const branchId = request.nextUrl.searchParams.get("branchId") || "";
-    if (query.length < 2 && !branchId) return ok({ employees: [], hint: "Digite pelo menos 2 letras ou sua matrícula." });
+    if (query.length < 2) return ok({ employees: [], hint: "Digite pelo menos 2 letras ou sua matrícula." });
 
     const supabase = getSupabaseAdmin();
     const ip = getClientIp(request.headers);
@@ -32,29 +31,37 @@ export async function GET(request: NextRequest) {
     if (Number(count || 0) > 40) return fail("Muitas buscas em sequência. Aguarde alguns instantes.", 429);
     await recordPinAttempt({ supabase, attemptedName: query || branchId, headers: request.headers, deviceInfo: request.headers.get("user-agent"), success: true, reason: "public_employee_search" });
 
+    // A busca é feita em memória para ignorar acentos: "Antonio" encontra
+    // "Antônio", "Natalia" encontra "Natália". O ilike do Postgres é sensível
+    // a acentos e deixava vários funcionários sem conseguir achar o próprio nome.
     let builder = supabase
       .from("employees")
       .select("id, registration_code, full_name, role, branch_id, branches:branches!employees_branch_id_fkey(name)")
       .eq("active", true)
       .order("full_name", { ascending: true })
-      .limit(10);
+      .limit(2000);
 
     if (branchId) builder = builder.eq("branch_id", branchId);
-    if (query) {
-      const safe = query.replace(/[,%]/g, "");
-      builder = builder.or(`full_name.ilike.%${safe}%,registration_code.ilike.%${safe}%`);
-    }
 
-    const { data, error } = await builder;
+    const { data: allEmployees, error } = await builder;
     if (error) return fail("Não foi possível buscar funcionários.", 500, error.message);
+
+    const normalizedQuery = normalizeSearchText(query);
+    const data = (allEmployees || [])
+      .filter((employee: any) => matchesEmployeeSearch(query, employee))
+      .sort((left: any, right: any) => {
+        const leftStarts = normalizeSearchText(left.full_name).startsWith(normalizedQuery) ? 0 : 1;
+        const rightStarts = normalizeSearchText(right.full_name).startsWith(normalizedQuery) ? 0 : 1;
+        return leftStarts - rightStarts || String(left.full_name).localeCompare(String(right.full_name), "pt-BR");
+      })
+      .slice(0, 10);
 
     const employees = (data || []).map((employee: any) => {
       const code = String(employee.registration_code || "").trim();
       return {
         id: employee.id,
-        registration_code: code || null,
         registration_code_masked: maskRegistration(code),
-        display_name: code ? `${maskRegistration(code)} • ${firstName(employee.full_name)}` : firstName(employee.full_name),
+        display_name: shortName(employee.full_name),
         role: employee.role,
         branch_id: employee.branch_id,
         branch_name: employee.branches?.name

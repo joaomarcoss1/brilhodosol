@@ -46,7 +46,7 @@ const settings: SystemSettings = {
   report_footer: ""
 };
 
-function calculate(overrides: Partial<Employee> = {}, params: { periodType?: "monthly" | "biweekly"; holidays?: MinimalHoliday[]; entries?: TimeEntry[]; overtimeReviews?: unknown[] } = {}) {
+function calculate(overrides: Partial<Employee> = {}, params: { periodType?: "monthly" | "biweekly"; holidays?: MinimalHoliday[]; entries?: TimeEntry[]; overtimeReviews?: any[]; payrollEventEntries?: any[]; payrollRuleSet?: any } = {}) {
   return calculatePayrollItemWithEngines({
     employee: { ...employee, ...overrides } as Employee,
     entries: params.entries || [],
@@ -54,6 +54,8 @@ function calculate(overrides: Partial<Employee> = {}, params: { periodType?: "mo
     holidays: params.holidays || [],
     schedules: [],
     overtimeReviews: params.overtimeReviews || [],
+    payrollEventEntries: params.payrollEventEntries || [],
+    payrollRuleSet: params.payrollRuleSet || null,
     settings,
     startDate: "2026-07-01",
     endDate: params.periodType === "biweekly" ? "2026-07-15" : "2026-07-31",
@@ -105,8 +107,43 @@ describe("motor de folha v019", () => {
     expect(result.base_calculation_rule).toBe("monthly_prorated_employment_period");
   });
 
+  it("aplica o método de proporcionalidade da regra homologada", () => {
+    const result = calculate({ admission_date: "2026-07-16" }, {
+      payrollRuleSet: { id: "rule-1", version: 3, salary_proration_method: "fixed_30", absence_day_divisor: 30 }
+    });
+    expect(result.base_salary).toBe(1600);
+    expect(result.payroll_rule_set_id).toBe("rule-1");
+    expect(result.payroll_rule_set_version).toBe(3);
+  });
+
   it("faz proporcionalidade para desligamento no período", () => {
     const result = calculate({ termination_date: "2026-07-15" });
     expect(result.base_salary).toBeCloseTo(3000 * 15 / 31, 2);
+  });
+
+  it("incorpora proventos e descontos gerenciais ao líquido", () => {
+    const result = calculate({}, {
+      payrollEventEntries: [
+        { employee_id: "emp-1", calculated_value: 250, payroll_events: { event_type: "earning" } },
+        { employee_id: "emp-1", calculated_value: 80, payroll_events: { event_type: "discount" } },
+        { employee_id: "emp-1", calculated_value: 999, payroll_events: { event_type: "informational" } }
+      ]
+    });
+    expect(result.event_earnings_amount).toBe(250);
+    expect(result.event_discounts_amount).toBe(80);
+    expect(result.final_amount).toBe(3000 - result.absence_discount_amount + 170);
+  });
+
+  it("não duplica diária adicional e hora extra para mensalista em dia de folga", () => {
+    const result = calculate({ salary_hour_divisor: 220 }, {
+      entries: [
+        { id: "sun-in", employee_id: "emp-1", branch_id: "branch-1", action: "start_shift", entry_date: "2026-07-05", entry_timestamp: "2026-07-05T11:00:00Z", status: "valid" },
+        { id: "sun-out", employee_id: "emp-1", branch_id: "branch-1", action: "end_shift", entry_date: "2026-07-05", entry_timestamp: "2026-07-05T15:00:00Z", status: "valid" }
+      ] as TimeEntry[],
+      overtimeReviews: [{ id: "ot", employee_id: "emp-1", entry_date: "2026-07-05", status: "approved", destination: "pay", approved_overtime_minutes: 240, approved_amount: 120 }]
+    });
+    expect(result.extra_days).toBe(1);
+    expect(result.extra_day_amount).toBe(0);
+    expect(result.overtime_amount).toBe(120);
   });
 });

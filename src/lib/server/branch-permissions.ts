@@ -20,7 +20,7 @@ export function canViewFinancialData(context: AdminContext) {
 }
 
 export function canManagePayroll(context: AdminContext) {
-  return PAYROLL_ROLES.has(context.role) || Boolean(context.canViewFinancialData);
+  return PAYROLL_ROLES.has(context.role);
 }
 
 export function canManageBranches(context: AdminContext) {
@@ -84,7 +84,7 @@ export function assertCanViewFinancial(context: AdminContext) {
 }
 
 export function assertCanEditFinancial(context: AdminContext) {
-  if (!canViewFinancialData(context)) {
+  if (!PAYROLL_ROLES.has(context.role)) {
     return fail("Você não tem permissão para alterar dados financeiros.", 403);
   }
   return null;
