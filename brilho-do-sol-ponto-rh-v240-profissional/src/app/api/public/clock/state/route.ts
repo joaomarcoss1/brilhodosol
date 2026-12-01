@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { actionLabels } from "@/lib/constants";
-import { getNextActions } from "@/lib/calculations";
+import { getNextActionsForJourney } from "@/lib/calculations";
 import { loadClockContext } from "@/lib/server/clock-context";
 import { getSupabaseAdmin } from "@/lib/server/db";
 import { fail, ok, readJson } from "@/lib/server/http";
@@ -62,7 +62,7 @@ export async function POST(request: NextRequest) {
       return fail("A filial definida na escala está inativa. Procure o gerente.", 409);
     }
 
-    const next = getNextActions(context.entries || []);
+    const next = getNextActionsForJourney(context.entries || [], context.journey);
     return ok({
       employee: {
         id: employee.id,

@@ -129,6 +129,23 @@ export function getNextActions(entries: Pick<TimeEntry, "action" | "status" | "e
   return { recommended: null, allowed: [] as TimeAction[] };
 }
 
+/**
+ * Mesma sequência de getNextActions, mas a recomendação respeita a escala:
+ * jornada sem almoço previsto (ex.: 13h às 19h) recomenda encerrar o expediente
+ * em vez de "Início do almoço". As ações permitidas não mudam.
+ */
+export function getNextActionsForJourney(
+  entries: Pick<TimeEntry, "action" | "status" | "entry_timestamp">[],
+  journey?: { expected_lunch_minutes?: number | null } | null
+) {
+  const next = getNextActions(entries);
+  const hasLunch = Number(journey?.expected_lunch_minutes ?? 60) > 0;
+  if (!hasLunch && next.recommended === "start_lunch") {
+    return { ...next, recommended: "end_shift" as TimeAction };
+  }
+  return next;
+}
+
 export function isOutOfOrder(action: TimeAction, entries: Pick<TimeEntry, "action" | "status" | "entry_timestamp">[]) {
   return !getNextActions(entries).allowed.includes(action);
 }

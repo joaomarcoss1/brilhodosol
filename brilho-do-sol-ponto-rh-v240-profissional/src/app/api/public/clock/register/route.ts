@@ -3,6 +3,7 @@ import { actionLabels } from "@/lib/constants";
 import {
   calculateDistanceMeters,
   getNextActions,
+  getNextActionsForJourney,
   isOutOfOrder,
   parseTimeToMinutes
 } from "@/lib/calculations";
@@ -271,7 +272,7 @@ export async function POST(request: NextRequest) {
           accuracyMeters: repeatedEntry.gps_accuracy_meters,
           insideAllowedRadius: repeatedEntry.inside_allowed_radius,
           status: repeatedEntry.status,
-          next: getNextActions(todayEntries || [])
+          next: getNextActionsForJourney(todayEntries || [], journey)
         });
       }
     }
@@ -563,7 +564,7 @@ export async function POST(request: NextRequest) {
       accuracyMeters: gpsAccuracy,
       insideAllowedRadius: inside,
       status: entry.status,
-      next: getNextActions(refreshedEntries || []),
+      next: getNextActionsForJourney(refreshedEntries || [], journey),
       branch: {
         id: branch.id,
         name: branch.name,

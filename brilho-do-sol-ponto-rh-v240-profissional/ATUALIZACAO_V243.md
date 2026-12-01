@@ -31,6 +31,8 @@ Nenhuma migration nova: basta publicar o código.
 10. Autorização temporária duplicada para a mesma filial não gera mais erro 500.
 11. Cálculo de minutos entre 00:00 e 00:59 protegido contra o formato "24h" de alguns navegadores.
 12. Cache do app instalado renovado (`brilho-ponto-v243`).
+13. Jornada sem almoço previsto (ex.: 13h às 19h) recomenda "Encerrar expediente" depois da entrada,
+    em vez de "Início do almoço".
 
 ## Ajustes de cadastro recomendados (feitos pelo RH no painel)
 

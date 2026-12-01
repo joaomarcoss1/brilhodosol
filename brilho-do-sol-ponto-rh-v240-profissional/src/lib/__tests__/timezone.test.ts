@@ -14,3 +14,17 @@ describe("minutos desde a meia-noite", () => {
     expect(minutesSinceMidnight(new Date("2026-12-01T03:10:00.000Z"))).toBe(10);
   });
 });
+
+import { getNextActionsForJourney } from "@/lib/calculations";
+
+describe("próximo ponto recomendado conforme a escala", () => {
+  const started = [{ action: "start_shift" as const, status: "valid" as const, entry_timestamp: "2026-12-01T16:00:00Z" }];
+  it("jornada sem almoço recomenda encerrar o expediente", () => {
+    const next = getNextActionsForJourney(started, { expected_lunch_minutes: 0 });
+    expect(next.recommended).toBe("end_shift");
+    expect(next.allowed).toContain("start_lunch");
+  });
+  it("jornada com almoço continua recomendando o almoço", () => {
+    expect(getNextActionsForJourney(started, { expected_lunch_minutes: 120 }).recommended).toBe("start_lunch");
+  });
+});
