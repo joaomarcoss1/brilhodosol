@@ -34,7 +34,12 @@ async function checkClockRateLimit(supabase: SupabaseClient, request: NextReques
     .eq("ip_address", clientIp(request))
     .in("reason", ["clock_register", "invalid_pin_register"])
     .gte("created_at", since);
-  if (error) return fail("Não foi possível validar o limite de tentativas.", 503);
+  // Se a consulta de controle falhar, o ponto não pode ser recusado por isso:
+  // o bloqueio por PIN incorreto continua ativo logo em seguida.
+  if (error) {
+    console.error("[clock-register] Falha ao consultar limite de tentativas", { message: error.message });
+    return null;
+  }
   if (Number(count || 0) >= CLOCK_RATE_LIMIT_MAX) {
     return fail("Muitas tentativas de registro. Aguarde alguns minutos e tente novamente.", 429);
   }
@@ -92,6 +97,21 @@ export async function POST(request: NextRequest) {
     });
     if (!validPin) return fail(getGenericPinErrorMessage(), 401);
 
+    // Toda recusa depois do PIN validado fica registrada com um código, para o RH
+    // conseguir ver no log por que um funcionário não conseguiu bater o ponto.
+    const reject = async (code: string, message: string, status: number, details?: unknown) => {
+      await recordPinAttempt({
+        supabase,
+        employeeId: employee.id,
+        attemptedName: code,
+        headers: request.headers,
+        deviceInfo: request.headers.get("user-agent"),
+        success: true,
+        reason: "clock_rejected"
+      });
+      return fail(message, status, details, { code });
+    };
+
     const context = await loadClockContext({
       supabase,
       employee: employee as any
@@ -112,7 +132,7 @@ export async function POST(request: NextRequest) {
 
     if (selectedBranchId !== employee.branch_id && !branchDecision.followsPublishedSchedule) {
       if (settings.allow_different_branch_with_authorization === false) {
-        return fail("Ponto em filial diferente está desativado nas configurações.", 403);
+        return reject("BRANCH_DIFFERENT_DISABLED", "Ponto em filial diferente está desativado nas configurações.", 403);
       }
       const { data: authorization, error: authError } = await supabase
         .from("employee_branch_authorizations")
@@ -122,34 +142,67 @@ export async function POST(request: NextRequest) {
         .eq("active", true)
         .lte("starts_on", today)
         .gte("ends_on", today)
+        .limit(1)
         .maybeSingle();
 
-      if (authError) return fail("Erro ao validar autorização temporária de filial.", 500, authError.message);
-      if (!authorization) return fail("Você não está autorizado a bater ponto nesta filial hoje.", 403);
+      if (authError) return reject("BRANCH_AUTH_QUERY_FAILED", "Erro ao validar autorização temporária de filial.", 500, authError.message);
+      if (!authorization) return reject("BRANCH_NOT_AUTHORIZED", "Você não está autorizado a bater ponto nesta filial hoje.", 403);
     }
 
-    const { data: branch, error: branchError } = await supabase
+    const { data: scheduledBranch, error: branchError } = await supabase
       .from("branches")
       .select("*")
       .eq("id", selectedBranchId)
       .eq("active", true)
       .maybeSingle();
-    if (branchError) return fail("Erro ao buscar a filial definida para o ponto.", 500, branchError.message);
-    if (!branch?.active) return fail("Filial inativa ou não encontrada.", 404);
+    if (branchError) return reject("BRANCH_QUERY_FAILED", "Erro ao buscar a filial definida para o ponto.", 500, branchError.message);
+    let branch = scheduledBranch;
+    if (!branch?.active) return reject("BRANCH_INACTIVE", "Filial inativa ou não encontrada.", 404);
 
-    if (branch.geofence_enabled === false) return fail("Esta filial está sem geofence ativa. Peça ao RH para configurar a localização no mapa.", 409);
+    if (branch.geofence_enabled === false) return reject("BRANCH_GEOFENCE_DISABLED", "Esta filial está sem geofence ativa. Peça ao RH para configurar a localização no mapa.", 409);
     if (!Number.isFinite(Number(branch.latitude)) || !Number.isFinite(Number(branch.longitude))) {
-      return fail("Filial sem geolocalização configurada. Configure no mapa antes de permitir pontos.", 409);
+      return reject("BRANCH_WITHOUT_GPS", "Filial sem geolocalização configurada. Configure no mapa antes de permitir pontos.", 409);
     }
     if (settings.block_clock_without_confirmed_branch_gps !== false) {
       const branchGpsReady = Boolean((branch as any).gps_ready) || (branch as any).geolocation_status === "confirmed";
       if (!branchGpsReady) {
-        return fail("A localização desta filial ainda não foi confirmada pelo RH. Valide a unidade no painel Filiais antes de liberar o ponto.", 409);
+        return reject("BRANCH_GPS_NOT_CONFIRMED", "A localização desta filial ainda não foi confirmada pelo RH. Valide a unidade no painel Filiais antes de liberar o ponto.", 409);
       }
     }
-    const distance = calculateDistanceMeters(Number(body.latitude), Number(body.longitude), Number(branch.latitude), Number(branch.longitude));
-    const allowedRadius = Number(branch.allowed_radius_meters || settings.default_radius_meters || 900);
-    const inside = distance <= allowedRadius;
+    let distance = calculateDistanceMeters(Number(body.latitude), Number(body.longitude), Number(branch.latitude), Number(branch.longitude));
+    let allowedRadius = Number(branch.allowed_radius_meters || settings.default_radius_meters || 900);
+    let inside = distance <= allowedRadius;
+    // Se a escala manda o funcionário para outra filial, mas ele está dentro do
+    // raio da filial do próprio cadastro, o ponto é aceito na filial do cadastro
+    // e enviado para revisão. Antes ele era recusado e ficava sem registro.
+    let branchDivergesFromSchedule = false;
+    if (!inside && branch.id !== employee.branch_id) {
+      const { data: homeBranch } = await supabase
+        .from("branches")
+        .select("*")
+        .eq("id", employee.branch_id)
+        .eq("active", true)
+        .maybeSingle();
+      const homeHasGps =
+        homeBranch &&
+        homeBranch.geofence_enabled !== false &&
+        Number.isFinite(Number(homeBranch.latitude)) &&
+        Number.isFinite(Number(homeBranch.longitude)) &&
+        (settings.block_clock_without_confirmed_branch_gps === false ||
+          Boolean((homeBranch as any).gps_ready) ||
+          (homeBranch as any).geolocation_status === "confirmed");
+      if (homeHasGps) {
+        const homeDistance = calculateDistanceMeters(Number(body.latitude), Number(body.longitude), Number(homeBranch.latitude), Number(homeBranch.longitude));
+        const homeRadius = Number(homeBranch.allowed_radius_meters || settings.default_radius_meters || 900);
+        if (homeDistance <= homeRadius) {
+          branch = homeBranch;
+          distance = homeDistance;
+          allowedRadius = homeRadius;
+          inside = true;
+          branchDivergesFromSchedule = true;
+        }
+      }
+    }
     const gpsAccuracy = Number.isFinite(Number(body.gpsAccuracyMeters)) ? Math.round(Number(body.gpsAccuracyMeters)) : null;
     const maxAccuracy = Number(settings.max_gps_accuracy_meters || 100);
     const poorAccuracy = Boolean(gpsAccuracy && gpsAccuracy > maxAccuracy);
@@ -173,10 +226,10 @@ export async function POST(request: NextRequest) {
         .limit(1)
         .maybeSingle()
     ]);
-    if (exceptionError || operationHoursError) return fail("Erro ao validar o horário operacional da filial.", 500, exceptionError?.message || operationHoursError?.message);
+    if (exceptionError || operationHoursError) return reject("BRANCH_HOURS_QUERY_FAILED", "Erro ao validar o horário operacional da filial.", 500, exceptionError?.message || operationHoursError?.message);
     const branchOperation = operationException || operationHours;
     if (action === "start_shift" && branchOperation?.is_closed) {
-      return fail("A filial está marcada como fechada nesta data. Solicite ao gestor uma correção de escala antes de iniciar a jornada.", 409);
+      return reject("BRANCH_CLOSED", "A filial está marcada como fechada nesta data. Solicite ao gestor uma correção de escala antes de iniciar a jornada.", 409);
     }
     const journeyStartMinutes = parseTimeToMinutes(journey.expected_start_time);
     const journeyEndMinutes = parseTimeToMinutes(journey.expected_end_time) + (journey.ends_next_day ? 24 * 60 : 0);
@@ -196,7 +249,7 @@ export async function POST(request: NextRequest) {
       outsideBranchOperation = operationRegistered < operationStart || operationRegistered > operationEnd;
     }
     if (outsideClockWindow && settings.clock_outside_window_policy === "block") {
-      return fail("O registro está fora da janela autorizada para esta jornada. Procure o gerente para solicitar uma exceção.", 403);
+      return reject("OUTSIDE_CLOCK_WINDOW", "O registro está fora da janela autorizada para esta jornada. Procure o gerente para solicitar uma exceção.", 403);
     }
 
     const todayEntries = context.entries;
@@ -208,7 +261,7 @@ export async function POST(request: NextRequest) {
         .select("*")
         .eq("idempotency_key", normalizedIdempotencyKey)
         .maybeSingle();
-      if (repeatedError) return fail("Erro ao verificar tentativa de ponto.", 500, repeatedError.message);
+      if (repeatedError) return reject("IDEMPOTENCY_QUERY_FAILED", "Erro ao verificar tentativa de ponto.", 500, repeatedError.message);
       if (repeatedEntry) {
         return ok({
           entry: repeatedEntry,
@@ -226,13 +279,13 @@ export async function POST(request: NextRequest) {
     const repeatedBreakAction = action === "start_break" || action === "end_break";
     const duplicatedAction = !repeatedBreakAction && (todayEntries || []).find((entry: any) => entry.action === action && ["valid", "pending_review", "adjusted"].includes(entry.status));
     if (duplicatedAction) {
-      return fail("Este ponto já foi registrado hoje.", 409);
+      return reject("ALREADY_REGISTERED", "Este ponto já foi registrado hoje.", 409);
     }
     const completedBreaks = (todayEntries || []).filter((entry: any) => entry.action === "end_break" && ["valid", "pending_review", "adjusted"].includes(entry.status)).length;
     const plannedAdditionalBreaks = journey.schedule_breaks.filter((item) => item.break_type !== "main_meal").length;
     const maximumAdditionalBreaks = plannedAdditionalBreaks || 1;
     if (action === "start_break" && completedBreaks >= maximumAdditionalBreaks) {
-      return fail("Todos os intervalos adicionais previstos para esta jornada já foram registrados.", 409);
+      return reject("BREAKS_EXHAUSTED", "Todos os intervalos adicionais previstos para esta jornada já foram registrados.", 409);
     }
     const breakSequence = action === "start_break" || action === "end_break" ? completedBreaks + 1 : null;
 
@@ -304,7 +357,7 @@ export async function POST(request: NextRequest) {
         review_flags: ["gps_impreciso", "poor_gps_accuracy"],
         schedule_compliance_status: "blocked"
       });
-      return fail(`A precisão do GPS está acima do limite permitido (${gpsAccuracy}m > ${maxAccuracy}m). Ative alta precisão e tente novamente.`, 403);
+      return reject("GPS_POOR_ACCURACY", `A precisão do GPS está acima do limite permitido (${gpsAccuracy}m > ${maxAccuracy}m). Ative alta precisão e tente novamente.`, 403);
     }
 
     if (!inside && !settings.allow_outside_radius_review) {
@@ -315,7 +368,7 @@ export async function POST(request: NextRequest) {
         review_flags: ["ponto_fora_do_raio", "outside_radius"],
         schedule_compliance_status: "blocked"
       });
-      return fail(`Você está a ${distance}m da filial. O raio permitido é ${allowedRadius}m.`, 403);
+      return reject("OUTSIDE_RADIUS", `Você está a ${distance}m da filial ${branch.name}. O raio permitido é ${allowedRadius}m.`, 403);
     }
 
     if (isOutOfOrder(action, todayEntries || [])) {
@@ -327,7 +380,8 @@ export async function POST(request: NextRequest) {
         schedule_compliance_status: "blocked"
       });
       const next = getNextActions(todayEntries || []);
-      return fail(
+      return reject(
+        "OUT_OF_ORDER",
         next.recommended
           ? `Ação fora de ordem. Próximo ponto esperado: ${actionLabels[next.recommended]}.`
           : "O expediente de hoje já foi encerrado.",
@@ -341,6 +395,7 @@ export async function POST(request: NextRequest) {
     if (poorAccuracy) reviewFlags.push("gps_impreciso", "poor_gps_accuracy");
     if (outsideClockWindow) reviewFlags.push("fora_da_janela_da_escala");
     if (outsideBranchOperation) reviewFlags.push("fora_horario_operacional_filial");
+    if (branchDivergesFromSchedule) reviewFlags.push("filial_divergente_da_escala");
     const registeredMinutes = registeredMinutesNow;
     if (action === "start_shift") {
       lateMinutes = computeLateFromJourney(journey, registeredMinutes, Number(journey.entry_tolerance_minutes ?? settings.late_tolerance_minutes ?? 15));
@@ -434,7 +489,8 @@ export async function POST(request: NextRequest) {
       !inside ||
       (poorAccuracy && Boolean(settings.require_review_on_poor_gps_accuracy)) ||
       (outsideClockWindow && settings.clock_outside_window_policy === "review") ||
-      outsideBranchOperation;
+      outsideBranchOperation ||
+      branchDivergesFromSchedule;
     if (needsJustification && !body.justificationText?.trim()) {
       return ok(
         {
@@ -480,9 +536,7 @@ export async function POST(request: NextRequest) {
         scheduleId: journey.schedule_id || null,
         action
       });
-      return fail(mappedError.message, mappedError.status, insertError.message, {
-        code: mappedError.code
-      });
+      return reject(mappedError.code, mappedError.message, mappedError.status, insertError.message);
     }
     const entryId = registration?.entry_id;
     const { data: entry, error: reloadError } = await supabase

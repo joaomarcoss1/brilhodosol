@@ -15,18 +15,62 @@ import type { PublicEmployee, TimeAction, TimeEntryStatus } from "@/types/domain
 type BranchOption = { id: string; name: string; type: string };
 type GeoState = "idle" | "searching" | "inside" | "outside" | "denied";
 
-function getPosition(): Promise<GeolocationPosition> {
+class GpsError extends Error {
+  constructor(message: string, readonly gpsCode: number) {
+    super(message);
+    this.name = "GpsError";
+  }
+}
+
+function gpsErrorMessage(code: number) {
+  if (code === 1) {
+    return "A localização está bloqueada para este site. Toque no cadeado ao lado do endereço, permita \"Localização\" e tente novamente.";
+  }
+  if (code === 3) {
+    return "O GPS demorou para responder. Confirme que a Localização do celular está ligada, vá para perto de uma porta ou janela e tente novamente.";
+  }
+  return "Não foi possível obter sua localização. Ligue a Localização (GPS) do celular e tente novamente.";
+}
+
+function readPosition(options: PositionOptions): Promise<GeolocationPosition> {
   return new Promise((resolve, reject) => {
-    if (!navigator.geolocation) {
-      reject(new Error("Este aparelho não oferece geolocalização pelo navegador."));
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(resolve, reject, {
-      enableHighAccuracy: true,
-      timeout: 15000,
-      maximumAge: 0
-    });
+    navigator.geolocation.getCurrentPosition(resolve, reject, options);
   });
+}
+
+// GeolocationPositionError não é uma instância de Error: antes o funcionário via
+// apenas uma mensagem genérica, sem saber que o problema era o GPS do aparelho.
+// Agora a primeira tentativa usa alta precisão e, se o GPS não responder (comum
+// dentro de lojas), uma segunda tentativa aceita a localização de rede/Wi-Fi.
+async function getPosition(): Promise<GeolocationPosition> {
+  if (typeof navigator === "undefined" || !navigator.geolocation) {
+    throw new GpsError("Este aparelho não oferece localização pelo navegador. Use outro celular ou atualize o navegador.", 2);
+  }
+  try {
+    return await readPosition({ enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  } catch (firstError) {
+    const firstCode = Number((firstError as GeolocationPositionError)?.code || 2);
+    if (firstCode === 1) throw new GpsError(gpsErrorMessage(1), 1);
+    try {
+      return await readPosition({ enableHighAccuracy: false, timeout: 20000, maximumAge: 60000 });
+    } catch (secondError) {
+      const secondCode = Number((secondError as GeolocationPositionError)?.code || firstCode);
+      throw new GpsError(gpsErrorMessage(secondCode), secondCode);
+    }
+  }
+}
+
+function reportClientEvent(payload: { employeeId?: string | null; event: string; code?: string | number }) {
+  try {
+    void fetch("/api/public/clock/client-event", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true
+    }).catch(() => undefined);
+  } catch {
+    // Diagnóstico não pode atrapalhar o registro.
+  }
 }
 
 async function readResponseData(response: Response) {
@@ -134,13 +178,42 @@ export function ClockPage() {
   }, []);
 
   useEffect(() => {
+    // Trocar de funcionário encerra a sessão anterior por completo. Antes o PIN do
+    // colega continuava no campo (travado em 4 dígitos) e o próximo funcionário
+    // recebia "PIN inválido" sem conseguir digitar o próprio PIN.
+    setPin("");
     setState(null);
     setMessage("");
     setError("");
     setPendingAction(null);
+    setJustification("");
     setShowOtherActions(false);
+    setGeoState("idle");
     setBranchId(employee?.branch_id || "");
   }, [employee]);
+
+  // Em aparelho compartilhado, a sessão validada não pode ficar aberta para o
+  // próximo funcionário: após 2 minutos sem uso, o PIN e a jornada são limpos.
+  useEffect(() => {
+    if (!state && !pin) return;
+    const timer = window.setTimeout(() => {
+      setPin("");
+      setState(null);
+      setPendingAction(null);
+      setJustification("");
+      setMessage("");
+    }, 2 * 60 * 1000);
+    return () => window.clearTimeout(timer);
+  }, [state, pin, pendingAction, justification]);
+
+  function finishSession() {
+    setLastConfirmation(null);
+    setPin("");
+    setState(null);
+    setPendingAction(null);
+    setJustification("");
+    setShowOtherActions(false);
+  }
 
   async function loadState() {
     if (!employee || pin.length !== 4) {
@@ -218,7 +291,12 @@ export function ClockPage() {
       setJustification("");
       await loadState();
     } catch (err) {
-      setGeoState(err instanceof Error && err.message.toLowerCase().includes("denied") ? "denied" : "idle");
+      if (err instanceof GpsError) {
+        setGeoState(err.gpsCode === 1 ? "denied" : "idle");
+        reportClientEvent({ employeeId: employee.id, event: "gps_error", code: err.gpsCode });
+      } else {
+        setGeoState("idle");
+      }
       setError(requestErrorMessage(err, "Não foi possível concluir o registro do ponto."));
       setMessage("");
     } finally {
@@ -262,7 +340,8 @@ export function ClockPage() {
       });
       setMessage(data.message || (data.can_clock_in ? "GPS confirmado." : "GPS ainda não está apto para ponto."));
     } catch (err) {
-      setGeoState(err instanceof Error && err.message.toLowerCase().includes("denied") ? "denied" : "idle");
+      setGeoState(err instanceof GpsError && err.gpsCode === 1 ? "denied" : "idle");
+      if (err instanceof GpsError) reportClientEvent({ employeeId: employee?.id, event: "gps_test_error", code: err.gpsCode });
       setError(requestErrorMessage(err, "Erro ao testar o GPS."));
       setMessage("");
     } finally {
@@ -282,7 +361,7 @@ export function ClockPage() {
   return (
     <PublicShell eyebrow="Ponto mobile" title="Registro de Ponto" subtitle="Informe seu nome e PIN para registrar sua jornada.">
       <div className="grid gap-4">
-        <EmployeeSearch selected={employee} onSelect={setEmployee} branchId={branchId} />
+        <EmployeeSearch selected={employee} onSelect={setEmployee} />
         <PinInput value={pin} onChange={setPin} disabled={loading} />
 
         <Field label="Filial de validação" hint="Use outra filial somente com autorização temporária do admin.">
@@ -408,7 +487,7 @@ export function ClockPage() {
               <p>Raio validado: {lastConfirmation.radiusMeters || 900}m</p>
               <p>Status: {statusLabels[lastConfirmation.status as TimeEntryStatus] || lastConfirmation.status}</p>
             </div>
-            <Button className="mt-4 w-full rounded-2xl" onClick={() => setLastConfirmation(null)}>
+            <Button className="mt-4 w-full rounded-2xl" onClick={lastConfirmation.action === "gps_test" ? () => setLastConfirmation(null) : finishSession}>
               Concluir
             </Button>
           </div>

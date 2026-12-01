@@ -66,9 +66,10 @@ export function minutesSinceMidnight(date = new Date(), timeZone = TIMEZONE) {
     timeZone,
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false
+    hourCycle: "h23"
   }).formatToParts(date);
-  const hour = Number(parts.find((part) => part.type === "hour")?.value || "0");
+  // Alguns motores ICU devolvem "24" para meia-noite com hour12:false; % 24 garante 0..23.
+  const hour = Number(parts.find((part) => part.type === "hour")?.value || "0") % 24;
   const minute = Number(parts.find((part) => part.type === "minute")?.value || "0");
   return hour * 60 + minute;
 }

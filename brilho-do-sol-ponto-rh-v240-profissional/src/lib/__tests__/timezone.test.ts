@@ -8,3 +8,9 @@ describe("fuso operacional America/Fortaleza", () => {
     expect(minutesSinceMidnight(instant)).toBe(21 * 60 + 30);
   });
 });
+
+describe("minutos desde a meia-noite", () => {
+  it("retorna 0..59 entre 00:00 e 00:59 locais (nunca 24h)", () => {
+    expect(minutesSinceMidnight(new Date("2026-12-01T03:10:00.000Z"))).toBe(10);
+  });
+});
