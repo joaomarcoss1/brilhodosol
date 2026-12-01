@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { isApproximateLocationWithinBranch } from "@/lib/services/clock-registration";
 import { calculateDistanceMeters } from "@/lib/calculations";
 import { getSupabaseAdmin } from "@/lib/server/db";
 import { fail, ok, readJson } from "@/lib/server/http";
@@ -79,8 +80,26 @@ export async function POST(request: NextRequest) {
     const gpsAccuracyOk = gpsAccuracyMeters === null || gpsAccuracyMeters <= maxAccuracyMeters;
     const geofenceEnabled = branch.geofence_enabled !== false;
     const gpsReady = Boolean(branch.gps_ready) || branch.geolocation_status === "confirmed";
-    const canClockIn = Boolean(branch.active && geofenceEnabled && hasBranchCoords && gpsReady && insideRadius && gpsAccuracyOk);
-    const reason = gpsReason({ branchActive: Boolean(branch.active), geofenceEnabled, hasBranchCoords, gpsReady, insideRadius, gpsAccuracyOk });
+    const canClockInExactly = Boolean(branch.active && geofenceEnabled && hasBranchCoords && gpsReady && insideRadius && gpsAccuracyOk);
+    let reason = gpsReason({ branchActive: Boolean(branch.active), geofenceEnabled, hasBranchCoords, gpsReady, insideRadius, gpsAccuracyOk });
+    // Mesma regra do registro: localização aproximada que alcança a filial é
+    // aceita em revisão do RH (ex.: computador da loja, sem GPS).
+    const approximateLocation =
+      Boolean(branch.active && geofenceEnabled && hasBranchCoords && gpsReady) &&
+      typeof distanceMeters === "number" &&
+      isApproximateLocationWithinBranch({
+        inside: insideRadius,
+        distanceMeters,
+        accuracyMeters: gpsAccuracyMeters,
+        maxAccuracyMeters,
+        radiusMeters
+      });
+    if (approximateLocation) {
+      reason = {
+        reason: "approximate_location",
+        message: `Localização aproximada (margem de ${gpsAccuracyMeters}m). O ponto pode ser registrado, mas irá para revisão do RH. Se estiver no celular, ative a localização precisa.`
+      } as typeof reason;
+    }
 
     return ok({
       employee_id: body.employeeId || null,
@@ -95,7 +114,8 @@ export async function POST(request: NextRequest) {
       geolocation_status: branch.geolocation_status || "pending",
       geolocation_confirmed_at: branch.geolocation_confirmed_at || null,
       gps_ready: gpsReady,
-      can_clock_in: canClockIn,
+      can_clock_in: canClockInExactly || approximateLocation,
+      approximate_location: approximateLocation,
       reason: reason.reason,
       message: reason.message,
       branch: {
@@ -107,7 +127,7 @@ export async function POST(request: NextRequest) {
       radiusMeters,
       insideAllowedRadius: insideRadius,
       gpsAccuracyOk,
-      status: canClockIn ? "ready" : reason.reason,
+      status: canClockInExactly ? "ready" : reason.reason,
     });
   } catch (error) {
     return fail(error instanceof Error ? error.message : "Erro inesperado no diagnóstico GPS.", 500);

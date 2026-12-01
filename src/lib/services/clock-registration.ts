@@ -106,3 +106,24 @@ export function mapClockPersistenceError(error: { code?: string | null; message?
     message: "O servidor não conseguiu concluir o registro. Nenhum ponto duplicado foi criado; tente novamente em alguns instantes."
   };
 }
+
+export const APPROXIMATE_LOCATION_MAX_UNCERTAINTY_METERS = 3000;
+
+/**
+ * Localização imprecisa (computador sem GPS, "localização precisa" desligada,
+ * posição por Wi-Fi/IP) cuja margem de erro alcança o raio da filial.
+ * Nesses casos o ponto é aceito em revisão do RH em vez de bloqueado.
+ * A margem considerada é limitada a 3 km para não aceitar outra cidade.
+ */
+export function isApproximateLocationWithinBranch(params: {
+  inside: boolean;
+  distanceMeters: number;
+  accuracyMeters: number | null;
+  maxAccuracyMeters: number;
+  radiusMeters: number;
+}) {
+  if (params.inside || !params.accuracyMeters) return false;
+  if (params.accuracyMeters <= params.maxAccuracyMeters) return false;
+  const uncertainty = Math.min(params.accuracyMeters, APPROXIMATE_LOCATION_MAX_UNCERTAINTY_METERS);
+  return params.distanceMeters - uncertainty <= params.radiusMeters;
+}

@@ -7,7 +7,7 @@ import {
   isOutOfOrder,
   parseTimeToMinutes
 } from "@/lib/calculations";
-import { mapClockPersistenceError, resolveClockBranch } from "@/lib/services/clock-registration";
+import { isApproximateLocationWithinBranch, mapClockPersistenceError, resolveClockBranch } from "@/lib/services/clock-registration";
 import { computeEarlyLeaveFromJourney, computeLateFromJourney } from "@/lib/services/schedule-engine";
 import { loadClockContext } from "@/lib/server/clock-context";
 import { getSupabaseAdmin } from "@/lib/server/db";
@@ -207,6 +207,18 @@ export async function POST(request: NextRequest) {
     const gpsAccuracy = Number.isFinite(Number(body.gpsAccuracyMeters)) ? Math.round(Number(body.gpsAccuracyMeters)) : null;
     const maxAccuracy = Number(settings.max_gps_accuracy_meters || 100);
     const poorAccuracy = Boolean(gpsAccuracy && gpsAccuracy > maxAccuracy);
+    // Localização aproximada (computador sem GPS, "localização precisa" desligada,
+    // posição por Wi-Fi/IP): se a margem de erro informada pelo aparelho alcança
+    // o raio da filial, o ponto é aceito e vai para revisão do RH, conforme a
+    // configuração "GPS impreciso → revisão". O limite evita aceitar posições de
+    // outra cidade.
+    const approximateLocation = isApproximateLocationWithinBranch({
+      inside,
+      distanceMeters: distance,
+      accuracyMeters: gpsAccuracy,
+      maxAccuracyMeters: maxAccuracy,
+      radiusMeters: allowedRadius
+    });
     const deviceInfo = body.deviceInfo || request.headers.get("user-agent") || "dispositivo não identificado";
     const weekday = new Date(`${workPeriodReference}T12:00:00Z`).getUTCDay();
     const [{ data: operationException, error: exceptionError }, { data: operationHours, error: operationHoursError }] = await Promise.all([
@@ -361,7 +373,7 @@ export async function POST(request: NextRequest) {
       return reject("GPS_POOR_ACCURACY", `A precisão do GPS está acima do limite permitido (${gpsAccuracy}m > ${maxAccuracy}m). Ative alta precisão e tente novamente.`, 403);
     }
 
-    if (!inside && !settings.allow_outside_radius_review) {
+    if (!inside && !approximateLocation && !settings.allow_outside_radius_review) {
       await supabase.from("time_entries").insert({
         ...baseEntry,
         status: "blocked",
@@ -392,7 +404,11 @@ export async function POST(request: NextRequest) {
 
     let lateMinutes = 0;
     let earlyLeaveMinutes = 0;
-    const reviewFlags: string[] = inside ? [] : ["ponto_fora_do_raio", "outside_radius"];
+    const reviewFlags: string[] = inside
+      ? []
+      : approximateLocation
+        ? ["localizacao_aproximada"]
+        : ["ponto_fora_do_raio", "outside_radius"];
     if (poorAccuracy) reviewFlags.push("gps_impreciso", "poor_gps_accuracy");
     if (outsideClockWindow) reviewFlags.push("fora_da_janela_da_escala");
     if (outsideBranchOperation) reviewFlags.push("fora_horario_operacional_filial");
@@ -563,6 +579,7 @@ export async function POST(request: NextRequest) {
       radiusMeters: allowedRadius,
       accuracyMeters: gpsAccuracy,
       insideAllowedRadius: inside,
+      approximateLocation,
       status: entry.status,
       next: getNextActionsForJourney(refreshedEntries || [], journey),
       branch: {

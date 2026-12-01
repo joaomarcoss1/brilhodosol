@@ -102,6 +102,75 @@ function requestErrorMessage(error: unknown, fallback: string) {
   return error.message || fallback;
 }
 
+type DeviceKind = "samsung" | "android" | "iphone" | "computer" | "other";
+
+function detectDevice(): DeviceKind {
+  if (typeof navigator === "undefined") return "other";
+  const ua = navigator.userAgent || "";
+  if (/SamsungBrowser/i.test(ua)) return "samsung";
+  if (/Android/i.test(ua)) return "android";
+  if (/iPhone|iPad|iPod/i.test(ua)) return "iphone";
+  if (/Windows NT|Macintosh|X11|CrOS/i.test(ua)) return "computer";
+  return "other";
+}
+
+const gpsSteps: Record<DeviceKind, string[]> = {
+  samsung: [
+    "Toque no cadeado à esquerda do endereço do site.",
+    "Toque em Permissões (ou Configurações do site) › Localização › Permitir.",
+    "Puxe a barra do topo da tela e confirme que Localização está ligada.",
+    "Se não aparecer a opção: Configurações do celular › Aplicativos › Samsung Internet › Permissões › Localização › Permitir.",
+    "Volte aqui e toque em Tentar novamente."
+  ],
+  android: [
+    "Toque no ícone à esquerda do endereço do site (cadeado ou ajustes).",
+    "Toque em Permissões › Localização › Permitir.",
+    "Puxe a barra do topo da tela e confirme que Localização está ligada.",
+    "Se continuar: Configurações do celular › Apps › Chrome › Permissões › Localização › Permitir durante o uso e ative \"Usar localização precisa\".",
+    "Volte aqui e toque em Tentar novamente."
+  ],
+  iphone: [
+    "Abra Ajustes › Privacidade e Segurança › Serviços de Localização e deixe ligado.",
+    "Na mesma tela, toque em Sites do Safari (ou Safari) › Durante o Uso e ative Localização Exata.",
+    "Volte ao Safari, toque em \"aA\" no endereço › Ajustes do Site › Localização › Permitir.",
+    "Toque em Tentar novamente."
+  ],
+  computer: [
+    "Computador não tem GPS: sempre que possível, bata o ponto pelo celular.",
+    "Para usar este computador, clique no cadeado ao lado do endereço › Localização › Permitir.",
+    "O ponto feito pelo computador usa localização aproximada e vai para revisão do RH."
+  ],
+  other: [
+    "Abra as configurações do navegador e permita a Localização para este site.",
+    "Confirme que a Localização (GPS) do aparelho está ligada.",
+    "Toque em Tentar novamente."
+  ]
+};
+
+function GpsHelp({ device }: { device: DeviceKind }) {
+  return (
+    <section className="rounded-3xl border-2 border-amber-300 bg-amber-50 p-4" aria-live="polite">
+      <div className="flex items-start gap-3">
+        <ShieldAlert className="mt-0.5 h-6 w-6 shrink-0 text-amber-700" />
+        <div className="grid min-w-0 gap-2">
+          <h2 className="font-black text-amber-950">Libere a localização para bater o ponto</h2>
+          <p className="text-sm font-semibold text-amber-900">
+            O navegador está bloqueando a localização deste site. Depois de bloqueada, ela não é pedida de novo: siga os passos abaixo.
+          </p>
+          <ol className="grid list-decimal gap-1 pl-5 text-sm font-semibold text-amber-950">
+            {gpsSteps[device].map((step) => (
+              <li key={step}>{step}</li>
+            ))}
+          </ol>
+          <Button type="button" variant="secondary" className="mt-1 w-full rounded-2xl" onClick={() => window.location.reload()}>
+            Tentar novamente
+          </Button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function LocationChip({ state, distance }: { state: GeoState; distance?: number }) {
   const label =
     state === "searching"
@@ -165,6 +234,24 @@ export function ClockPage() {
   const [geoState, setGeoState] = useState<GeoState>("idle");
   const [lastConfirmation, setLastConfirmation] = useState<any>(null);
   const [showOtherActions, setShowOtherActions] = useState(false);
+  const [device, setDevice] = useState<DeviceKind>("other");
+
+  useEffect(() => {
+    setDevice(detectDevice());
+    // Se o navegador já bloqueou a localização, mostra o passo a passo antes
+    // mesmo da primeira tentativa (o Chrome não volta a perguntar).
+    try {
+      navigator.permissions
+        ?.query({ name: "geolocation" as PermissionName })
+        .then((status) => {
+          if (status.state === "denied") setGeoState("denied");
+          status.onchange = () => setGeoState(status.state === "denied" ? "denied" : "idle");
+        })
+        .catch(() => undefined);
+    } catch {
+      // Navegadores sem Permissions API seguem o fluxo normal.
+    }
+  }, []);
 
   useEffect(() => {
     fetch("/api/public/branches")
@@ -275,7 +362,7 @@ export function ClockPage() {
         if (data.requiredBranch?.id) setBranchId(data.requiredBranch.id);
         throw new Error(data.error || `O registro não foi concluído (HTTP ${response.status}).`);
       }
-      setGeoState((data.insideAllowedRadius || data.inside_radius) ? "inside" : "outside");
+      setGeoState((data.insideAllowedRadius || data.inside_radius || data.approximateLocation || data.approximate_location) ? "inside" : "outside");
       setLastConfirmation({
         action,
         confirmation: data.confirmation,
@@ -284,6 +371,7 @@ export function ClockPage() {
         radiusMeters: data.radiusMeters,
         status: data.status,
         branchName: data.branch?.name || state?.clockBranch?.name || branches.find((branch) => branch.id === branchId)?.name || employee.branch_name || "Filial",
+        approximateLocation: Boolean(data.approximateLocation),
         timestamp: new Date().toISOString()
       });
       setMessage(`${data.confirmation} Distância: ${data.distanceMeters}m. Precisão GPS: ${data.accuracyMeters || "não informada"}m.`);
@@ -327,7 +415,7 @@ export function ClockPage() {
       });
       const data = await readResponseData(response);
       if (!response.ok) throw new Error(data.error || "Não foi possível testar o GPS.");
-      setGeoState((data.insideAllowedRadius || data.inside_radius) ? "inside" : "outside");
+      setGeoState((data.insideAllowedRadius || data.inside_radius || data.approximateLocation || data.approximate_location) ? "inside" : "outside");
       setLastConfirmation({
         action: "gps_test",
         confirmation: data.message,
@@ -377,6 +465,12 @@ export function ClockPage() {
         {branchError ? <p className="rounded-2xl border border-amber-200 bg-amber-50 p-3 text-sm font-bold text-amber-900">{branchError}</p> : null}
 
         <LocationChip state={geoState} distance={lastConfirmation?.distanceMeters} />
+        {geoState === "denied" ? <GpsHelp device={device} /> : null}
+        {device === "computer" && geoState !== "denied" ? (
+          <p className="rounded-2xl border border-amber-200 bg-amber-50 p-3 text-xs font-bold text-amber-900">
+            Você está usando um computador, que não tem GPS. O ponto usará localização aproximada e irá para revisão do RH. Sempre que possível, use o celular.
+          </p>
+        ) : null}
         <Button type="button" variant="ghost" onClick={testGps} disabled={loading || !branchId} loading={loading && geoState === "searching"} className="w-full rounded-2xl border border-brand-100 bg-white text-brand-800 hover:bg-brand-50">
           <Navigation className="h-4 w-4" />
           Testar GPS da filial
@@ -486,6 +580,9 @@ export function ClockPage() {
               <p>Precisão GPS: {lastConfirmation.accuracyMeters || "-"}m</p>
               <p>Raio validado: {lastConfirmation.radiusMeters || 900}m</p>
               <p>Status: {statusLabels[lastConfirmation.status as TimeEntryStatus] || lastConfirmation.status}</p>
+              {lastConfirmation.approximateLocation ? (
+                <p className="font-bold text-amber-800">Localização aproximada: o RH vai conferir este ponto.</p>
+              ) : null}
             </div>
             <Button className="mt-4 w-full rounded-2xl" onClick={lastConfirmation.action === "gps_test" ? () => setLastConfirmation(null) : finishSession}>
               Concluir

@@ -54,3 +54,21 @@ describe("clock registration", () => {
     expect(result.status).toBe(409);
   });
 });
+
+import { isApproximateLocationWithinBranch } from "@/lib/services/clock-registration";
+
+describe("localização aproximada", () => {
+  const base = { inside: false, maxAccuracyMeters: 120, radiusMeters: 900 };
+  it("aceita para revisão o computador da loja (1318 m, precisão 50 km)", () => {
+    expect(isApproximateLocationWithinBranch({ ...base, distanceMeters: 1318, accuracyMeters: 50000 })).toBe(true);
+  });
+  it("não aceita GPS preciso fora do raio", () => {
+    expect(isApproximateLocationWithinBranch({ ...base, distanceMeters: 1318, accuracyMeters: 20 })).toBe(false);
+  });
+  it("não aceita posição de outra cidade mesmo com precisão ruim", () => {
+    expect(isApproximateLocationWithinBranch({ ...base, distanceMeters: 25000, accuracyMeters: 50000 })).toBe(false);
+  });
+  it("ignora quando já está dentro do raio", () => {
+    expect(isApproximateLocationWithinBranch({ ...base, inside: true, distanceMeters: 10, accuracyMeters: 50000 })).toBe(false);
+  });
+});
