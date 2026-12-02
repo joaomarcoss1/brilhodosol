@@ -171,6 +171,58 @@ function GpsHelp({ device }: { device: DeviceKind }) {
   );
 }
 
+const MIN_JUSTIFICATION_LENGTH = 8;
+
+// O pedido de justificativa aparece no lugar dos botões de ponto. Antes ele surgia
+// abaixo da tela enquanto o botão "Registrar agora" continuava ativo e fixo no
+// rodapé: o funcionário tocava de novo no botão e recebia o mesmo pedido em loop.
+function JustificationPrompt({
+  action,
+  message,
+  value,
+  onChange,
+  onSubmit,
+  onCancel,
+  loading
+}: {
+  action: TimeAction;
+  message: string;
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+  loading: boolean;
+}) {
+  const remaining = Math.max(0, MIN_JUSTIFICATION_LENGTH - value.trim().length);
+  return (
+    <section className="grid gap-3 rounded-3xl border-2 border-amber-300 bg-amber-50 p-4" aria-live="assertive">
+      <div className="flex items-start gap-3">
+        <ShieldAlert className="mt-1 h-6 w-6 shrink-0 text-amber-700" />
+        <div className="min-w-0">
+          <h2 className="font-black text-amber-950">Justifique para registrar: {actionLabels[action]}</h2>
+          <p className="text-sm font-semibold text-amber-900">{message}</p>
+        </div>
+      </div>
+      <Textarea
+        autoFocus
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder="Ex.: ônibus atrasou, consulta médica, combinado com o gerente"
+        className="min-h-24"
+      />
+      <p className="text-xs font-bold text-amber-800">
+        {remaining > 0 ? `Escreva mais ${remaining} caractere${remaining === 1 ? "" : "s"} para liberar o envio.` : "Pronto para enviar."}
+      </p>
+      <Button type="button" size="lg" variant="secondary" className="w-full rounded-2xl" disabled={loading || remaining > 0} loading={loading} onClick={onSubmit}>
+        Enviar justificativa e registrar
+      </Button>
+      <button type="button" disabled={loading} onClick={onCancel} className="text-sm font-bold text-amber-900 underline underline-offset-2">
+        Cancelar
+      </button>
+    </section>
+  );
+}
+
 function LocationChip({ state, distance }: { state: GeoState; distance?: number }) {
   const label =
     state === "searching"
@@ -354,6 +406,7 @@ export function ClockPage() {
       });
       const data = await readResponseData(response);
       if (response.status === 202 && data.requiresJustification) {
+        setGeoState("idle");
         setPendingAction(action);
         setMessage(data.message || (data.can_clock_in ? "GPS confirmado." : "GPS ainda não está apto para ponto."));
         return;
@@ -502,63 +555,64 @@ export function ClockPage() {
               </div>
               <Badge tone="green">{state.today}</Badge>
             </div>
-            {recommendedAction ? (
-              <Button
-                type="button"
-                size="lg"
-                variant="secondary"
-                disabled={loading || (!allowed.includes(recommendedAction) && state.next?.recommended !== recommendedAction)}
+            {pendingAction ? (
+              <JustificationPrompt
+                action={pendingAction}
+                message={message}
+                value={justification}
+                onChange={setJustification}
                 loading={loading}
-                onClick={() => register(recommendedAction)}
-                className="sticky bottom-24 z-10 w-full rounded-2xl shadow-[0_18px_44px_rgba(244,197,66,0.25)] sm:static"
-              >
-                <LocateFixed className="h-5 w-5" />
-                Registrar agora: {actionLabels[recommendedAction]}
-              </Button>
-            ) : null}
-            <button type="button" onClick={() => setShowOtherActions((value) => !value)} className="flex items-center justify-center gap-2 rounded-2xl border border-brand-100 bg-white px-4 py-3 text-sm font-black text-brand-800">
-              Outras opções de ponto
-              <ChevronDown className={`h-4 w-4 transition ${showOtherActions ? "rotate-180" : ""}`} />
-            </button>
-            {showOtherActions ? (
-              <div className="grid gap-3">
-                {secondaryActions.map((action) => (
-                  <Button
-                    key={action}
-                    type="button"
-                    size="lg"
-                    variant="ghost"
-                    disabled={loading || !allowed.includes(action)}
-                    loading={loading && pendingAction === action}
-                    onClick={() => register(action)}
-                    className="w-full rounded-2xl shadow-none"
-                  >
-                    <LocateFixed className="h-5 w-5" />
-                    {actionLabels[action]}
-                  </Button>
-                ))}
-              </div>
-            ) : null}
+                onSubmit={() => register(pendingAction, justification)}
+                onCancel={() => {
+                  setPendingAction(null);
+                  setJustification("");
+                  setMessage("");
+                }}
+              />
+            ) : (
+              <>
+              {recommendedAction ? (
+                <Button
+                  type="button"
+                  size="lg"
+                  variant="secondary"
+                  disabled={loading || (!allowed.includes(recommendedAction) && state.next?.recommended !== recommendedAction)}
+                  loading={loading}
+                  onClick={() => register(recommendedAction)}
+                  className="sticky bottom-24 z-10 w-full rounded-2xl shadow-[0_18px_44px_rgba(244,197,66,0.25)] sm:static"
+                >
+                  <LocateFixed className="h-5 w-5" />
+                  Registrar agora: {actionLabels[recommendedAction]}
+                </Button>
+              ) : null}
+              <button type="button" onClick={() => setShowOtherActions((value) => !value)} className="flex items-center justify-center gap-2 rounded-2xl border border-brand-100 bg-white px-4 py-3 text-sm font-black text-brand-800">
+                Outras opções de ponto
+                <ChevronDown className={`h-4 w-4 transition ${showOtherActions ? "rotate-180" : ""}`} />
+              </button>
+              {showOtherActions ? (
+                <div className="grid gap-3">
+                  {secondaryActions.map((action) => (
+                    <Button
+                      key={action}
+                      type="button"
+                      size="lg"
+                      variant="ghost"
+                      disabled={loading || !allowed.includes(action)}
+                      loading={loading && pendingAction === action}
+                      onClick={() => register(action)}
+                      className="w-full rounded-2xl shadow-none"
+                    >
+                      <LocateFixed className="h-5 w-5" />
+                      {actionLabels[action]}
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
+              </>
+            )}
           </section>
         ) : null}
 
-        {pendingAction ? (
-          <section className="rounded-3xl border-2 border-amber-300 bg-amber-50 p-4">
-            <div className="flex items-start gap-3">
-              <ShieldAlert className="mt-1 h-6 w-6 text-amber-700" />
-              <div className="grid flex-1 gap-3">
-                <div>
-                  <h2 className="font-black text-amber-950">Justificativa obrigatória</h2>
-                  <p className="text-sm text-amber-900">{message}</p>
-                </div>
-                <Textarea value={justification} onChange={(event) => setJustification(event.target.value)} placeholder="Explique o motivo" />
-                <Button type="button" disabled={loading || justification.trim().length < 8} onClick={() => register(pendingAction, justification)}>
-                  Enviar justificativa e registrar
-                </Button>
-              </div>
-            </div>
-          </section>
-        ) : null}
 
         {state?.entries?.length ? <DayTimeline entries={state.entries} /> : null}
         {message && !pendingAction ? <p className="rounded-2xl border border-emerald-200 bg-emerald-50 p-3 text-sm font-bold text-emerald-900">{message}</p> : null}

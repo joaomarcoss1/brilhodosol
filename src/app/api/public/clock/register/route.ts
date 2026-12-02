@@ -47,6 +47,41 @@ async function checkClockRateLimit(supabase: SupabaseClient, request: NextReques
   return null;
 }
 
+function hhmm(time?: string | null) {
+  return time ? String(time).slice(0, 5) : null;
+}
+
+function justificationMessage(params: {
+  lateMinutes: number;
+  earlyLeaveMinutes: number;
+  lunchVariationMinutes: number;
+  status: string;
+  journey: { expected_start_time?: string | null; expected_end_time?: string | null; expected_lunch_start_time?: string | null; expected_lunch_end_time?: string | null; expected_lunch_minutes?: number | null };
+}) {
+  const { journey } = params;
+  if (params.lateMinutes > 0) {
+    return `Entrada ${params.lateMinutes} min depois do horário da escala (${hhmm(journey.expected_start_time) || "previsto"}). Escreva o motivo para registrar.`;
+  }
+  if (params.earlyLeaveMinutes > 0) {
+    return `Saída ${params.earlyLeaveMinutes} min antes do horário da escala (${hhmm(journey.expected_end_time) || "previsto"}). Escreva o motivo para registrar.`;
+  }
+  const minutes = params.lunchVariationMinutes;
+  switch (params.status) {
+    case "lunch_early":
+      return `Saída para o almoço ${minutes} min antes do previsto (${hhmm(journey.expected_lunch_start_time) || "escala"}). Escreva o motivo para registrar.`;
+    case "lunch_late":
+      return `Retorno do almoço ${minutes} min depois do previsto (${hhmm(journey.expected_lunch_end_time) || "escala"}). Escreva o motivo para registrar.`;
+    case "lunch_long":
+      return `Almoço ${minutes} min maior que o previsto (${journey.expected_lunch_minutes || 0} min). Escreva o motivo para registrar.`;
+    case "break_early":
+    case "break_late":
+    case "break_long":
+      return `Pausa fora do previsto na escala (${minutes} min). Escreva o motivo para registrar.`;
+    default:
+      return `Ocorrência de ${minutes} min em relação à escala. Escreva o motivo para registrar.`;
+  }
+}
+
 export async function POST(request: NextRequest) {
   try {
     const body = await readJson<{
@@ -516,12 +551,13 @@ export async function POST(request: NextRequest) {
           lateMinutes,
           earlyLeaveMinutes,
           lunchVariationMinutes,
-          message:
-            lateMinutes > 0
-              ? `Atraso de ${lateMinutes} minutos. Informe uma justificativa para registrar.`
-              : earlyLeaveMinutes > 0
-                ? `Saída antecipada de ${earlyLeaveMinutes} minutos. Informe uma justificativa para registrar.`
-                : `Ocorrência em um intervalo previsto (${lunchVariationMinutes} minutos). Informe uma justificativa para registrar.`
+          message: justificationMessage({
+            lateMinutes,
+            earlyLeaveMinutes,
+            lunchVariationMinutes,
+            status: scheduleComplianceStatus,
+            journey
+          })
         },
         { status: 202 }
       );
