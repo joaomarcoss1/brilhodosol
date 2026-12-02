@@ -1,4 +1,4 @@
-const CACHE_NAME = "brilho-ponto-v245";
+const CACHE_NAME = "brilho-ponto-v246";
 const STATIC_ASSETS = ["/manifest.webmanifest", "/logo-brilho-do-sol.jpeg"];
 
 self.addEventListener("install", (event) => {

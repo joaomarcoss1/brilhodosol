@@ -100,10 +100,10 @@ export async function POST(request: NextRequest) {
   const permissionError = await requirePermission({ ...auth, permission: "schedules.create" });
   if (permissionError) return permissionError;
   const parsed = schema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os dados do turno.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os dados do turno: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   if (parsed.data.branch_id && !canAccessBranch(auth.context, parsed.data.branch_id)) return fail("Você não tem acesso a esta filial.", 403);
   const { validation, payload } = templatePayload(parsed.data);
-  if (!validation.valid) return fail("O modelo de turno é inválido.", 400, validation.issues.map((issue) => issue.message).join(" "));
+  if (!validation.valid) return fail(`O modelo de turno é inválido: ${validation.issues.map((issue) => issue.message).join(" ")}`, 400);
   const finalPayload = parsed.data.duplicate ? { ...payload, code: `${payload.code}-COPIA` } : payload;
   const { data, error } = await auth.supabase.from("shift_templates").insert({ ...finalPayload, created_by: auth.context.id, updated_by: auth.context.id }).select("*").single();
   if (error) return fail("Erro ao criar modelo de turno.", 500, error.message);
@@ -122,7 +122,7 @@ export async function PUT(request: NextRequest) {
   if (!oldData) return fail("Modelo de turno não encontrado.", 404);
   if (oldData.branch_id && !canAccessBranch(auth.context, oldData.branch_id)) return fail("Você não tem acesso a este turno.", 403);
   const { validation, payload } = templatePayload(parsed.data);
-  if (!validation.valid) return fail("O modelo de turno é inválido.", 400, validation.issues.map((issue) => issue.message).join(" "));
+  if (!validation.valid) return fail(`O modelo de turno é inválido: ${validation.issues.map((issue) => issue.message).join(" ")}`, 400);
   const { data, error } = await auth.supabase.from("shift_templates").update({ ...payload, updated_by: auth.context.id }).eq("id", parsed.data.id).select("*").single();
   if (error) return fail("Erro ao atualizar modelo de turno.", 500, error.message);
   await writeAuditLog({ supabase: auth.supabase, context: auth.context, action: "update", entity: "shift_templates", entityId: parsed.data.id, oldData, newData: data });

@@ -93,7 +93,7 @@ async function insertBatch(
   for (const row of rows) {
     const validation = validateSchedule(row);
     if (!validation.valid) {
-      return fail("Uma escala do lote é inválida.", 409, validation.issues.map((issue) => issue.message).join(" "));
+      return fail(`Uma escala do lote é inválida: ${validation.issues.map((issue) => issue.message).join(" ")}`, 409);
     }
   }
   const { data, error } = await auth.supabase.rpc("apply_schedule_batch_v020", {
@@ -132,7 +132,7 @@ export async function POST(request: NextRequest) {
   const auth = await requireAdmin(request);
   if ("error" in auth) return auth.error;
   const parsed = schema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os dados da ação em lote.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os dados da ação em lote: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   const body = parsed.data;
 
   if (body.action === "apply_template") {

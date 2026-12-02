@@ -93,7 +93,7 @@ export async function POST(request: NextRequest) {
   const permissionError = await requirePermission({ ...auth, permission: "payroll.calculate" });
   if (permissionError) return permissionError;
   const parsed = schema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os dados do lançamento.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os dados do lançamento: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   const periodError = await assertPeriodOpen(auth, parsed.data.payroll_period_id);
   if (periodError) return periodError;
   const employeeError = await assertEmployeeInScope({ supabase: auth.supabase, context: auth.context, employeeId: parsed.data.employee_id });

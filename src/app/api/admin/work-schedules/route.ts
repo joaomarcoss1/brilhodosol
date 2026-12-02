@@ -150,7 +150,7 @@ async function readAndValidate(request: NextRequest, adminId: string, existing: 
   const raw = await readJson<unknown>(request);
   const parsed = scheduleSchema.safeParse(raw);
   if (!parsed.success) {
-    return { error: fail("Revise os campos da escala.", 400, parsed.error.issues.map((issue) => issue.message).join(" ")) };
+    return { error: fail(`Revise os campos da escala: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400) };
   }
   const payload = schedulePayload(parsed.data, adminId);
   const validation = validateSchedule({
@@ -159,7 +159,7 @@ async function readAndValidate(request: NextRequest, adminId: string, existing: 
     breaks: resolvedBreaks(parsed.data)
   }, existing);
   if (!validation.valid) {
-    return { error: fail("A escala possui conflitos.", 409, validation.issues.map((issue) => issue.message).join(" ")) };
+    return { error: fail(`A escala possui conflitos: ${validation.issues.map((issue) => issue.message).join(" ")}`, 409) };
   }
   return { parsed: parsed.data, payload };
 }
@@ -182,6 +182,20 @@ async function closedPeriodConflict(
     startDate: payload.effective_from,
     endDate: payload.effective_until
   });
+}
+
+// As funções do banco recusam alterações por regra de negócio (ex.: "Não é permitido
+// substituir retroativamente uma escala já utilizada"). Antes a rota devolvia só
+// um 500 genérico e o administrador não sabia o que corrigir.
+function scheduleSaveFailure(error: { code?: string | null; message?: string | null }, fallback: string) {
+  const message = String(error.message || "");
+  if (error.code === "P0001" && message) {
+    const hint = /retroativamente/i.test(message)
+      ? " Para mudar uma escala já usada, informe a nova data de início (a partir de hoje) e o motivo: a escala anterior é encerrada automaticamente."
+      : "";
+    return fail(`${message}.${hint}`, 409);
+  }
+  return fail(fallback, 500, message);
 }
 
 export async function GET(request: NextRequest) {
@@ -278,7 +292,7 @@ export async function POST(request: NextRequest) {
     administrator_uuid: auth.context.id,
     change_reason_value: parsed.change_reason || "Criação de escala v2.2"
   });
-  if (error) return fail("A escala e seus intervalos não puderam ser salvos.", 500, error.message);
+  if (error) return scheduleSaveFailure(error, "A escala e seus intervalos não puderam ser salvos.");
   const { data, error: reloadError } = await auth.supabase.from("work_schedules").select("*, schedule_breaks(*)").eq("id", savedId).single();
   if (reloadError) return fail("A escala foi salva, mas não pôde ser recarregada.", 500, reloadError.message);
   await writeAuditLog({ supabase: auth.supabase, context: auth.context, action: "create", entity: "work_schedules", entityId: data.id, newData: data });
@@ -295,7 +309,7 @@ export async function PUT(request: NextRequest) {
   const { data: oldData } = await auth.supabase.from("work_schedules").select("*, schedule_breaks(*)").eq("id", raw.id).maybeSingle();
   if (!oldData) return fail("Escala não encontrada.", 404);
   const parsed = scheduleSchema.safeParse(raw);
-  if (!parsed.success) return fail("Revise os campos da escala.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os campos da escala: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   if (parsed.data.schedule_status === "published") {
     const publishPermission = await requirePermission({ ...auth, permission: "schedules.publish" });
     if (publishPermission) return publishPermission;
@@ -310,7 +324,7 @@ export async function PUT(request: NextRequest) {
   if (existingError) return fail("Erro ao validar conflitos de escala.", 500, existingError.message);
   const payload = schedulePayload(parsed.data, auth.context.id);
   const validation = validateSchedule({ ...payload, id: raw.id, breaks: resolvedBreaks(parsed.data) }, (existing || []) as ExistingSchedule[]);
-  if (!validation.valid) return fail("A escala possui conflitos.", 409, validation.issues.map((issue) => issue.message).join(" "));
+  if (!validation.valid) return fail(`A escala possui conflitos: ${validation.issues.map((issue) => issue.message).join(" ")}`, 409);
   if (oldData?.branch_id && !canAccessBranch(auth.context, oldData.branch_id)) return fail("Você não tem acesso a esta escala.", 403);
   const scopeError = await assertEmployeeInScope({ supabase: auth.supabase, context: auth.context, employeeId: payload.employee_id });
   if (scopeError) return scopeError;
@@ -332,7 +346,7 @@ export async function PUT(request: NextRequest) {
     administrator_uuid: auth.context.id,
     change_reason_value: parsed.data.change_reason || null
   });
-  if (error) return fail("A escala e seus intervalos não puderam ser atualizados.", 500, error.message);
+  if (error) return scheduleSaveFailure(error, "A escala e seus intervalos não puderam ser atualizados.");
   const { data, error: reloadError } = await auth.supabase.from("work_schedules").select("*, schedule_breaks(*)").eq("id", savedId).single();
   if (reloadError) return fail("A escala foi atualizada, mas não pôde ser recarregada.", 500, reloadError.message);
   await writeAuditLog({ supabase: auth.supabase, context: auth.context, action: "update", entity: "work_schedules", entityId: data.id, oldData, newData: data });

@@ -62,7 +62,7 @@ export async function POST(request: NextRequest) {
   const permissionError = await requirePermission({ ...auth, permission: "schedules.create" });
   if (permissionError) return permissionError;
   const parsed = createSchema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os dados da solicitação.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os dados da solicitação: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   const body = parsed.data;
   if (body.effective_until && body.effective_from && body.effective_until < body.effective_from) {
     return fail("O fim da alteração não pode ser anterior ao início.", 400);
@@ -98,7 +98,7 @@ export async function PUT(request: NextRequest) {
   const permissionError = await requirePermission({ ...auth, permission: "schedules.update" });
   if (permissionError) return permissionError;
   const parsed = decisionSchema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise a decisão da solicitação.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise a decisão da solicitação: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   const body = parsed.data;
   if (body.decision === "reject" && body.admin_observation.length < 3) {
     return fail("Informe o motivo da rejeição.", 400);

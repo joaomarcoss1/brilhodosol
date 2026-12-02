@@ -44,7 +44,7 @@ async function save(request: NextRequest, method: "insert" | "update") {
   const permissionError = await requirePermission({ ...auth, permission: "payroll.calculate" });
   if (permissionError) return permissionError;
   const parsed = schema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os dados do evento.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os dados do evento: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   if (parsed.data.branch_id && !canAccessBranch(auth.context, parsed.data.branch_id)) return fail("Filial fora do seu escopo.", 403);
   if (parsed.data.homologation_status === "homologated" && auth.context.role !== "master_admin") {
     return fail("Somente o administrador master pode homologar uma rubrica.", 403);

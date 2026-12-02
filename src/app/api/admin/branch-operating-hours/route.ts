@@ -62,7 +62,7 @@ async function save(request: NextRequest, method: "insert" | "update") {
   const permissionError = await requirePermission({ ...auth, permission: "branches.manage" });
   if (permissionError) return permissionError;
   const parsed = schema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os horários informados.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os horários informados: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   if (!canAccessBranch(auth.context, parsed.data.branch_id)) return fail("Você não tem acesso a esta filial.", 403);
   const validationError = validateHours(parsed.data);
   if (validationError) return fail(validationError, 400);

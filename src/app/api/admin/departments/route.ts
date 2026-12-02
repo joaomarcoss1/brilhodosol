@@ -38,7 +38,7 @@ export async function POST(request: NextRequest) {
   const permissionError = await requirePermission({ ...auth, permission: "schedules.create" });
   if (permissionError) return permissionError;
   const parsed = schema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os dados do setor.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os dados do setor: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   if (parsed.data.branch_id && !canAccessBranch(auth.context, parsed.data.branch_id)) return fail("Você não tem acesso a esta filial.", 403);
   const { data, error } = await auth.supabase.from("departments").insert({ ...parsed.data, created_by: auth.context.id }).select("*").single();
   if (error) return fail("Erro ao criar setor.", 500, error.message);

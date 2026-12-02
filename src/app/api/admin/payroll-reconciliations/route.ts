@@ -44,7 +44,7 @@ export async function POST(request: NextRequest) {
   const permissionError = await requirePermission({ ...auth, permission: "payroll.approve" });
   if (permissionError) return permissionError;
   const parsed = createSchema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os dados da conciliação.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os dados da conciliação: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   const body = parsed.data;
   const scopeError = await assertPayrollInScope({ supabase: auth.supabase, context: auth.context, payrollId: body.payroll_period_id });
   if (scopeError) return scopeError;

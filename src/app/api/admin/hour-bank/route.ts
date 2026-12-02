@@ -42,7 +42,7 @@ export async function POST(request: NextRequest) {
   const permissionError = await requirePermission({ ...auth, permission: "hour_bank.manage" });
   if (permissionError) return permissionError;
   const parsed = movementSchema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os dados do movimento.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os dados do movimento: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   const body = parsed.data;
   const employeeCheck = await assertEmployeeInScope({ supabase: auth.supabase, context: auth.context, employeeId: body.employee_id });
   if (employeeCheck) return employeeCheck;

@@ -16,7 +16,7 @@ export async function PATCH(request: NextRequest) {
   const auth = await requireAdmin(request, ["master_admin", "rh_financeiro"]);
   if ("error" in auth) return auth.error;
   const parsed = adjustmentSchema.safeParse(await readJson<unknown>(request));
-  if (!parsed.success) return fail("Revise os dados do ajuste.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+  if (!parsed.success) return fail(`Revise os dados do ajuste: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   const body = parsed.data;
 
   const { data: oldData, error: oldError } = await auth.supabase

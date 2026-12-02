@@ -45,7 +45,7 @@ export async function POST(request: NextRequest) {
   if (permissionError) return permissionError;
   const parsed = schema.safeParse(await readJson<unknown>(request));
   if (!parsed.success) {
-    return fail("Revise o divisor e a vigência.", 400, parsed.error.issues.map((issue) => issue.message).join(" "));
+    return fail(`Revise o divisor e a vigência: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`, 400);
   }
   if (parsed.data.status === "homologated" && auth.context.role !== "master_admin") {
     return fail("Somente o administrador master pode homologar o divisor. Salve como rascunho para revisão.", 403);
